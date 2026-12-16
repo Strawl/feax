@@ -189,6 +189,7 @@ def create_direct_solve_fn(
                         device_id=options.cudss_options.device_id,
                         mtype_id=options.cudss_options.mtype_id,
                         mview_id=options.cudss_options.mview_id,
+                        devices=options.cudss_options.devices,
                     )
             csr_values = csr_data[:_actual_nnz]
             x, _ = cudss_solver(b, csr_values)
@@ -240,7 +241,8 @@ def create_direct_factorizer(options: DirectSolverOptions):
             token = None
         if token is None:
             token = factorize(values, indptr.astype(np.int32), indices[:nnz].astype(np.int32),
-                              device_id=co.device_id, mtype_id=co.mtype_id, mview_id=co.mview_id)
+                              device_id=co.device_id, mtype_id=co.mtype_id, mview_id=co.mview_id,
+                              devices=co.devices)
         else:
             token = refactorize(token, values)
         state["token"], state["key"] = token, key

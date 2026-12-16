@@ -8,6 +8,7 @@
 | `bench_shared_factor_pcg.py` | Many *different* stiffness matrices solved with one shared factorization: `fe.vmap` of the solver (lhs batch) with `fe.shared_factor` — batched CG preconditioned by the factors of the mean matrix |
 | `bench_topopt_batched_shared.py` | B independent topology optimizations (one design per load case) solved with `fe.vmap`: one shared factorization per evaluation (`shared`) vs. one factorization per case (`direct`) |
 | `bench_topopt_batched_oc.py` | The same at scale (100 designs at 500k DOF): the solves go through `fe.vmap` with `fe.shared_factor` (one factorization per `chunk`), OC updates, timing CSVs |
+| `bench_multigpu.py` | The cantilever with the direct (cuDSS) solver, one factorization split over k GPUs of a node (`CUDSSOptions(devices=...)`, cuDSS multi-GPU mode), also its gradient. Needs a spineax with multi-GPU support |
 
 ## `bench_linear_elasticity.py`
 

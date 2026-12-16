@@ -301,7 +301,13 @@ class CUDSSOptions:
         - UPPER: Upper triangular portion only
         - LOWER: Lower triangular portion only
     device_id : int, default 0
-        CUDA device ID to use
+        CUDA device ID to use. Ignored by a spineax with multi-GPU support,
+        which factorizes on the GPU holding the arrays
+    devices : tuple of int, optional
+        Split one factorization over these GPUs of the node, e.g. ``(0, 1)``
+        (cuDSS multi-GPU mode). Must include the GPU holding the arrays.
+        Needs a spineax with multi-GPU support; set
+        ``XLA_PYTHON_CLIENT_PREALLOCATE=false`` to leave memory for cuDSS.
 
     Examples
     --------
@@ -334,6 +340,7 @@ class CUDSSOptions:
     matrix_type: Union[CUDSSMatrixType, str, int] = CUDSSMatrixType.SYMMETRIC
     matrix_view: Union[CUDSSMatrixView, str, int] = CUDSSMatrixView.FULL
     device_id: int = 0
+    devices: Optional[tuple] = None
 
     def __post_init__(self):
         """Validate and convert matrix_type and matrix_view to enums if needed."""
@@ -715,6 +722,7 @@ def resolve_direct_solver(
             matrix_type=cudss_mtype,
             matrix_view=cudss_mview,
             device_id=options.cudss_options.device_id,
+            devices=options.cudss_options.devices,
         )
         resolved = replace(
             options,

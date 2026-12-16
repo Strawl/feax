@@ -24,7 +24,16 @@ Notes on the mapping
 * ``CuDSSSolver`` is reproduced as an ``equinox`` module with the same static
   fields and a ``__call__(b, csr_values) -> (x, aux)`` returning a 2-tuple, as
   the fork did.
+* ``devices=(0, 1, ...)`` splits ONE factorization over several GPUs of a node
+  (cuDSS multi-GPU mode); they must include the GPU holding the arrays. A
+  spineax without multi-GPU support raises ``NotImplementedError`` instead of
+  silently factorizing on one GPU.
+* A spineax with ``devices`` factorizes on the GPU holding the arrays and
+  deprecates ``device_id``, so ``device_id`` only goes to older versions.
 """
+
+import inspect
+from typing import Optional
 
 import equinox as eqx
 from jax import Array
@@ -46,11 +55,32 @@ from spineax.cudss.solver import (
 )
 
 
+_HAS_MG = "devices" in inspect.signature(_analyze).parameters
+
+
+def has_multi_gpu() -> bool:
+    """Whether the installed spineax can split a factorization over GPUs."""
+    return _HAS_MG
+
+
+def _gpu_kwargs(device_id, devices) -> dict:
+    """The GPU keyword the installed spineax understands: ``devices``, or
+    ``device_id`` before it had multi-GPU support."""
+    if _HAS_MG:
+        return {"devices": devices}
+    if devices is not None:
+        raise NotImplementedError(
+            "CUDSSOptions(devices=...) needs a spineax with cuDSS multi-GPU "
+            "support; the installed spineax has none.")
+    return {"device_id": device_id}
+
+
 def factorize(csr_values, csr_offsets, csr_columns, *,
-              device_id: int = 0, mtype_id=1, mview_id=1):
+              device_id: int = 0, mtype_id=1, mview_id=1, devices=None):
     """Analyze + numerically factorize a CSR matrix, returning a solve-ready token."""
     token = _analyze(csr_values, csr_offsets, csr_columns,
-                     mtype_id=mtype_id, mview_id=mview_id, device_id=device_id)
+                     mtype_id=mtype_id, mview_id=mview_id,
+                     **_gpu_kwargs(device_id, devices))
     return _numeric_factorize(token, csr_values)
 
 
@@ -86,10 +116,11 @@ class CuDSSSolver(eqx.Module):
     device_id: int = eqx.field(static=True)
     mtype_id: int = eqx.field(static=True)
     mview_id: int = eqx.field(static=True)
+    devices: Optional[tuple] = eqx.field(static=True, default=None)
 
     def __call__(self, b, csr_values):
         token = _analyze(csr_values, self.csr_offsets, self.csr_columns,
                          mtype_id=self.mtype_id, mview_id=self.mview_id,
-                         device_id=self.device_id)
+                         **_gpu_kwargs(self.device_id, self.devices))
         token = _numeric_factorize(token, csr_values)
         return _solve(token, b), token
