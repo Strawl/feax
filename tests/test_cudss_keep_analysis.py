@@ -37,10 +37,10 @@ class Elasticity(fe.Problem):
         return [lambda u, x, t: np.array([0., 0., t])]
 
 
-def _setup():
-    mesh = fe.mesh.box_mesh((8., 4., 4.), mesh_size=1.)
+def _setup(size=(8., 4., 4.)):
+    mesh = fe.mesh.box_mesh(size, mesh_size=1.)
     problem = Elasticity(mesh, vec=3, dim=3, ele_type="HEX8",
-                         location_fns=[lambda p: np.isclose(p[0], 8.)])
+                         location_fns=[lambda p: np.isclose(p[0], size[0])])
     bc = fe.DirichletBCConfig([fe.DirichletBCSpec(
         location=lambda p: np.isclose(p[0], 0.), component="all", value=0.)]).create_bc(problem)
     load = [(fe.TracedParams.create_uniform_surface_var(problem, 1e-2),)]
@@ -92,6 +92,28 @@ def test_steps_keep_the_analysis(matrix_type, devices):
 
     (j, _), _ = step(designs[0], first)                # a used token: rebuilt, still right
     onp.testing.assert_allclose(j, refs[0][0], rtol=1e-9)
+
+
+@needs_cudss
+@pytest.mark.parametrize("matrix_type", ["SPD", "SYMMETRIC"])
+def test_factor_of_another_mesh_is_an_error(matrix_type):
+    """Two boxes with the same matrix size and number of nonzeros."""
+    solvers = []
+    for size in ((3., 2., 2.), (2., 3., 2.)):
+        problem, bc, rho, params = _setup(size)
+        ts = fe.TracedStructure.from_problem(problem)
+        solvers.append((_solver(problem, bc, params(rho), ts, matrix_type=matrix_type),
+                        params(rho), ts))
+    (a, tp_a, ts_a), (b, tp_b, ts_b) = solvers
+    right = b(tp_b, traced_structure=ts_b).dofs
+    other = a.factor(tp_a, traced_structure=ts_a)
+    assert other.nnz == b.factor(tp_b, traced_structure=ts_b).nnz
+    other = jax.block_until_ready(a.factor(tp_a, traced_structure=ts_a))   # in the cache again
+    with pytest.raises(Exception, match="fingerprint mismatch"):
+        jax.block_until_ready(b(tp_b, traced_structure=ts_b, factor=other)[0].dofs)
+    # the solver still works, with its own factor
+    sol, _ = b(tp_b, traced_structure=ts_b, factor=b.factor(tp_b, traced_structure=ts_b))
+    onp.testing.assert_allclose(sol.dofs, right, rtol=1e-9, atol=1e-12 * onp.abs(right).max())
 
 
 def test_factor_needs_a_reusable_factorization():

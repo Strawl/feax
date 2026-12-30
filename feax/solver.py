@@ -118,7 +118,8 @@ class Solver:
                 tp = update(tp, dc)
 
         The adjoint solve reuses the same factors. An old token still gives the
-        right solution, but its factorization is rebuilt, analysis included.
+        right solution, but its factorization is rebuilt, analysis included. A
+        token of another mesh raises an error.
         Needs ``linear=True`` and ``DirectSolverOptions(solver="cudss",
         reuse_factorization=True)`` with a SYMMETRIC or SPD matrix type.
         """

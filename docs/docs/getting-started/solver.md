@@ -111,7 +111,10 @@ def step(tp, factor):
 (c, factor), dc = step(tp, factor)
 ```
 
-It needs `linear=True`, `reuse_factorization=True` and a `SYMMETRIC` or `SPD` matrix type, on one GPU or with `devices=`. Always pass on the newest token: an older one still gives the right solution, but its factorization is rebuilt, analysis included.
+It needs `linear=True`, `reuse_factorization=True` and a `SYMMETRIC` or `SPD` matrix type, on one GPU or with `devices=`. Always pass on the newest token: an older one still gives the right solution, but its factorization is rebuilt, analysis included. A token from another mesh raises an error.
+
+- **Several tokens in one loop** (two meshes, say) need `FEAX_CUDSS_FACTOR_CACHE` set to their number before `import feax`. The default of 1 lets them evict each other, and every step runs the analysis again.
+- **The returned token carries no gradient.** Use it for the next step, not for another solve inside the same loss.
 
 Leave it **off** (the default) for: single forward solves with no gradient (nothing to reuse), non-symmetric or uncertain-symmetry operators, memory-tight large problems, and pipelines that interleave many distinct factorizations (a token whose factorization has been evicted from the cache is factorized again at solve time, which costs a full factorization). Turn it **on** when the operator is genuinely symmetric/SPD, you take gradients or `vmap` over many load cases, and the factors fit in memory.
 

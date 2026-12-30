@@ -14,6 +14,7 @@ Key Features:
 - create_linear_solver: high-level differentiable solver for linear problems
 """
 
+import dataclasses
 import logging
 import os
 from typing import Any, Callable, Optional
@@ -449,6 +450,10 @@ def create_linear_solver(
             """``_factor_and_solve`` on the pattern ``factor`` was analyzed for."""
             res = res_bc_parametric(initial_guess, traced_params, effective_bc, ts)
             op = J_bc_csr_parametric(initial_guess, traced_params, effective_bc, ts)
+            # Hand over this mesh's pattern, not the token's own: feax-cudss compares it
+            # with the analyzed one, so a factor of another mesh is an error.
+            factor = dataclasses.replace(factor, offsets=op.indptr.astype(np.int32),
+                                         columns=op.indices.astype(np.int32))
             # Cholesky has no pivots to keep; an indefinite matrix gets new ones.
             renew = _refactorize if _mtype_id == 3 else _factorize_values
             token = renew(factor, op.data)
@@ -600,7 +605,7 @@ def create_linear_solver(
                           devices=_devices)
 
     def solver_wrapper(traced_params, initial_guess=None, bc=None, traced_structure=None,
-                       preconditioner=None, factor=None):
+                       preconditioner=None, *, factor=None):
         effective_bc = bc if isinstance(bc, DirichletBC) else _default_bc
         ig = default_initial_guess if (can_omit_initial_guess and initial_guess is None) else initial_guess
         if ig is None:
