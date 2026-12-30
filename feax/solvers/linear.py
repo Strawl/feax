@@ -21,6 +21,7 @@ from typing import Any, Callable, Optional
 
 import jax
 import jax.numpy as np
+import numpy as onp
 
 from ..assembler import (
     create_J_bc_csr_function,
@@ -123,6 +124,17 @@ def linear_solve_adjoint(
     return sol
 
 
+def _check_self_adjoint(load_error, asymmetry):
+    """Host check of ``skip_adjoint_solve``: raise where its gradient would be wrong."""
+    if not max(onp.max(load_error), onp.max(asymmetry)) < 1e-5:
+        raise ValueError(
+            "skip_adjoint_solve=True would give a wrong gradient. The objective must be the "
+            "compliance load . u of this solve's own load, with zero prescribed displacements "
+            f"(relative mismatch {onp.max(load_error):.1e}), and the stiffness matrix must be "
+            f"symmetric (relative asymmetry {onp.max(asymmetry):.1e}).")
+    return onp.ones_like(load_error)
+
+
 def linear_solve(
     J_bc_applied,
     res_bc_applied,
@@ -180,6 +192,7 @@ def create_linear_solver(
     traced_structure=None,
     preconditioner=None,
     adjoint_preconditioner=None,
+    skip_adjoint_solve: bool = False,
 ) -> Callable[[Any, np.ndarray], np.ndarray]:
     """Create a differentiable solver for linear FE problems.
 
@@ -218,6 +231,8 @@ def create_linear_solver(
     adjoint_preconditioner : callable, optional
         The same for the adjoint solve. Defaults to ``preconditioner`` (and to
         its per-call override) when the adjoint solve is Krylov.
+    skip_adjoint_solve : bool, default False
+        See :func:`feax.create_solver`.
 
     Returns
     -------
@@ -565,7 +580,35 @@ def create_linear_solver(
 
         return (vjp_iv, None, vjp_bc, None, None)
 
-    differentiable_solve.defvjp(f_fwd, f_bwd)
+    def self_adjoint_bwd(res, v):
+        """``f_bwd`` without a solve. The free rows of the solve read K u = -r0, r0 being
+        the residual at u = 0. If v = -a r0 and K = K^T, the adjoint is a u; both are checked."""
+        traced_params, sol, effective_bc, ts = res[:4]
+        rows = effective_bc.bc_rows
+        free = lambda w: w.at[rows].set(0.)
+        residual = lambda s: res_bc_parametric(s, traced_params, effective_bc, ts)
+        error = lambda x, ref: np.linalg.norm(x - ref) / np.maximum(
+            np.linalg.norm(ref), np.finfo(ref.dtype).tiny)
+        u, fixed = free(sol), sol - free(sol)
+        r0 = free(residual(fixed))
+        a = -np.vdot(r0, v) / np.maximum(np.vdot(r0, r0), np.finfo(r0.dtype).tiny)
+        # random, since K u nearly cancels for a smooth u; much larger than u, so K x >> r0
+        x = free(jax.random.normal(jax.random.PRNGKey(0), u.shape, u.dtype)) * (
+            1. + np.max(np.abs(u)))
+        res_x, vjp = jax.vjp(residual, fixed + x)
+        one = jax.pure_callback(
+            _check_self_adjoint, jax.ShapeDtypeStruct((), v.dtype),
+            error(-a * r0, free(v)), error(free(vjp(x)[0]), free(res_x) - r0),
+            vmap_method="broadcast_all")
+        # Dirichlet rows as in _bc_corrected
+        adjoint_vec = one * (a * u).at[rows].set((v - a * vjp(u)[0])[rows])
+        _, f_vjp = jax.vjp(lambda tp, bc_arg: res_bc_parametric(sol, tp, bc_arg, ts),
+                           traced_params, effective_bc)
+        vjp_iv, vjp_bc = jax.tree_util.tree_map(_safe_negate, f_vjp(adjoint_vec))
+        return (vjp_iv, None, vjp_bc, None, None)
+
+    bwd = self_adjoint_bwd if skip_adjoint_solve else f_bwd
+    differentiable_solve.defvjp(f_fwd, bwd)
 
     # The same solve on a factorization the caller holds: only the numeric
     # phase runs, and the token it leaves behind is returned for the next call.
@@ -578,7 +621,7 @@ def create_linear_solver(
         return (sol, token), (traced_params, sol, effective_bc, ts, None, token)
 
     def g_bwd(res, cotangents):
-        return f_bwd(res, cotangents[0])
+        return bwd(res, cotangents[0])
 
     solve_on_factor.defvjp(g_fwd, g_bwd)
 

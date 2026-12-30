@@ -377,6 +377,8 @@ def vmap(solver: Solver, in_axes: Any = 0, *, batch: str = "auto",
     if not isinstance(solver, Solver):
         raise TypeError("feax.vmap takes the solver returned by feax.create_solver or a "
                         f"LinearSystemBatch (got {type(solver).__name__}); jax.vmap batches any function.")
+    if solver.skip_adjoint_solve:
+        raise NotImplementedError("feax.vmap does not support skip_adjoint_solve=True; use jax.vmap.")
     if not solver.linear and not solver.traced_newton:
         raise NotImplementedError(
             "feax.vmap batches the standard traced Newton solver; this solver runs a host "

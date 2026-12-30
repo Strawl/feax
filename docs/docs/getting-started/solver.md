@@ -156,6 +156,10 @@ jax.effects_barrier()                       # the reports arrive asynchronously
 `tol` is relative to the residual at the initial guess, not to the load. A good initial guess therefore saves few iterations: the target shrinks with it. To stop at a fixed accuracy, use an absolute tolerance: `KrylovSolverOptions(tol=0., atol=eta * norm(load))`.
 :::
 
+#### Compliance without a backward solve (`skip_adjoint_solve`)
+
+For the compliance `load · u` of a linear problem, the adjoint is `u` up to a factor. `create_solver(..., linear=True, skip_adjoint_solve=True)` uses that instead of solving again, which halves the time of a gradient with CG. It is off by default. When it is on, the backward pass raises an error if the objective is not the compliance of this solve's own load (write it as `load · u`, not as the strain energy), a prescribed displacement is not zero, or the matrix is not symmetric.
+
 Reach for a direct solver when the problem is well-conditioned and fits in memory, and Krylov when memory is the binding constraint.
 
 ### Preconditioners

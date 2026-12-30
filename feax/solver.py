@@ -83,6 +83,7 @@ class Solver:
                             for fe_, v_ in zip(problem.fes, problem.vec))
         self._res_fn = None
         self._J_fn = None
+        self.skip_adjoint_solve = False
         self.nullspace = None  # a ConstantNullspace when nullspace="constant"
 
     def __call__(self, *args, **kwargs):
@@ -171,6 +172,7 @@ def create_solver(
     adjoint_preconditioner=None,
     nullspace: Optional[str] = None,
     extra_state=None,
+    skip_adjoint_solve: bool = False,
 ) -> Callable:
     """Create a differentiable solver with custom VJP for gradient computation.
 
@@ -337,6 +339,12 @@ def create_solver(
         differentiable, and works with ``jax.jit`` / ``jax.vmap`` /
         :func:`feax.vmap`. The call-time ``bc=`` override is not accepted.
         See :mod:`feax.solvers.nullspace`.
+    skip_adjoint_solve : bool, default False
+        For the compliance ``load . u`` of a linear problem: take the adjoint
+        from ``u`` (they are equal up to a factor) instead of solving for it.
+        The backward pass raises an error if the objective is not a multiple
+        of this solve's own load times ``u``, a prescribed displacement is not
+        zero, or the matrix is not symmetric. It never falls back to a solve.
 
     Returns
     -------
@@ -428,6 +436,7 @@ def create_solver(
                            and not (isinstance(preconditioner, AMGPreconditioner)
                                     and preconditioner.rebuild_every != 0)))
         out.nullspace = _null
+        out.skip_adjoint_solve = skip_adjoint_solve
         return out
 
     # SolverOptions is now deprecated
@@ -436,6 +445,11 @@ def create_solver(
             "SolverOptions has been removed. "
             "Use DirectSolverOptions or KrylovSolverOptions."
         )
+
+    if skip_adjoint_solve and (not linear or projection is not None or adjoint_solver_options
+                               is not None or adjoint_preconditioner is not None):
+        raise ValueError("skip_adjoint_solve=True needs linear=True, and takes no projection, "
+                         "adjoint_solver_options or adjoint_preconditioner.")
 
     # Validate extra_residual_fn constraints
     if extra_residual_fn is not None:
@@ -600,6 +614,7 @@ def create_solver(
             traced_structure=traced_structure,
             preconditioner=preconditioner,
             adjoint_preconditioner=adjoint_preconditioner,
+            skip_adjoint_solve=skip_adjoint_solve,
         ))
 
     # 3) Nonlinear Newton path

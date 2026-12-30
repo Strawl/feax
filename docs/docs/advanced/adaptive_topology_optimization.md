@@ -114,7 +114,7 @@ class CantileverPipeline(Pipeline):
         solver_opts = fe.DirectSolverOptions()
         self._solver = fe.create_solver(
             problem, bc, solver_options=solver_opts,
-            adjoint_solver_options=solver_opts,
+            skip_adjoint_solve=True,   # compliance needs no backward solve
             linear=True, traced_params=sample_iv)
 
     def objective(self, rho, beta=1.0):
@@ -323,7 +323,7 @@ class CantileverPipeline(Pipeline):
         solver_opts = fe.DirectSolverOptions()
         self._solver = fe.create_solver(
             problem, bc, solver_options=solver_opts,
-            adjoint_solver_options=solver_opts,
+            skip_adjoint_solve=True,   # compliance needs no backward solve
             linear=True, traced_params=sample_iv)
 
     def objective(self, rho, beta=1.0):

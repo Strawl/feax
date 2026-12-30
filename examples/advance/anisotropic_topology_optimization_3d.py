@@ -197,7 +197,7 @@ def main():
     solver = fe.create_solver(
         problem, bc=bc,
         solver_options=solver_opts,
-        adjoint_solver_options=solver_opts,
+        skip_adjoint_solve=True,   # compliance needs no backward solve
         linear=True, traced_params=sample_iv,
         traced_structure=ts,
     )
