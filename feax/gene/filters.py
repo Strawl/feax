@@ -9,6 +9,7 @@ from typing import Callable
 import jax
 import jax.experimental.sparse as jsparse
 import jax.numpy as np
+import numpy as onp
 
 import feax as fe
 
@@ -375,6 +376,57 @@ def density_filter(rho_source, mesh, radius: float, weight_type: str = "cone") -
 # ============================================================================
 # Projection and Threshold Functions
 # ============================================================================
+
+
+def create_grid_density_filter(dims, radius: float, sharding=None) -> Callable:
+    """The cone filter of :func:`create_density_filter` for element fields on a box of
+    ``dims = (nx, ny, nz)`` equal cubes, on one or several devices.
+
+    The weights are applied by FFT instead of a stored neighbour list, whose size grows
+    with ``radius**3``. The result is the same up to rounding.
+
+    Args:
+        dims: Elements per axis
+        radius: Filter radius in element edges (up to 1: no filtering)
+        sharding: Optional ``NamedSharding`` that splits a field along x over the
+            devices. Each device then filters its own part and receives only the
+            element planes within ``radius`` of its cuts.
+
+    Returns:
+        filter_fn: ``(nx, ny, nz) -> (nx, ny, nz)``, pure JAX and differentiable
+    """
+    if radius <= 1.0:
+        return lambda rho: rho
+    if sharding is None:
+        sharding = jax.sharding.NamedSharding(
+            jax.sharding.Mesh(jax.devices()[:1], ("x",)), jax.sharding.PartitionSpec("x"))
+    device_mesh = sharding.mesh
+    axis, = device_mesh.axis_names
+    parts = device_mesh.devices.size
+    width = dims[0] // parts
+    w = int(onp.ceil(radius)) - 1                     # the weight is zero at the radius
+    if dims[0] % parts or w > width:
+        raise ValueError(f"cannot split nx={dims[0]} over {parts} devices with radius {radius}: "
+                         "nx must be a multiple of the devices and a part at least as wide "
+                         "as the filter")
+    offsets = onp.stack(onp.meshgrid(*[onp.arange(-w, w + 1)] * 3, indexing="ij"), axis=-1)
+    cone = onp.maximum(radius - onp.linalg.norm(offsets, axis=-1), 0.0)
+    size = (width + 2 * w, dims[1] + 2 * w, dims[2] + 2 * w)
+    spectrum = onp.fft.rfftn(cone, size, axes=(0, 1, 2))
+    up = [(i, i + 1) for i in range(parts - 1)]
+    down = [(i + 1, i) for i in range(parts - 1)]
+
+    def part(x):
+        below = jax.lax.ppermute(x[-w:], axis, up)
+        above = jax.lax.ppermute(x[:w], axis, down)
+        x = np.concatenate([below, x, above])
+        y = np.fft.irfftn(np.fft.rfftn(x, size) * spectrum, size)
+        return y[2 * w:, w:w + dims[1], w:w + dims[2]]
+
+    smooth = jax.jit(jax.shard_map(part, mesh=device_mesh, in_specs=sharding.spec,
+                                   out_specs=sharding.spec))
+    weight_sum = smooth(jax.device_put(np.ones(dims), sharding))
+    return lambda rho: np.clip(smooth(rho) / weight_sum, 0.0, 1.0)
 
 
 def heaviside_projection(rho, beta=10.0, threshold=0.5):

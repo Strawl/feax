@@ -65,6 +65,7 @@ from .length_scale import (
 from .filters import (
     DensityFilter,
     create_density_filter,
+    create_grid_density_filter,
     create_helmholtz_filter,
     density_filter,
     helmholtz_filter,
@@ -85,6 +86,7 @@ __all__ = [
     'create_helmholtz_filter',
     'helmholtz_filter',
     'create_density_filter',
+    'create_grid_density_filter',
     'DensityFilter',
     'density_filter',
 

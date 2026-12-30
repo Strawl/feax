@@ -81,6 +81,10 @@ class DenseCMG:
     ``n_slabs``    : number of devices (default 1); ``devices``: which ones.
     ``pre, post``  : Chebyshev degrees; ``cheb_ratio``: interval ``[lam/ratio, lam]``.
     ``coarse_tol, coarse_maxit`` : block-Jacobi PCG on the coarsest level.
+    ``spring``     : optional nodal springs to the ground, ``(nx+1, ny+1, nz+1, vec)``:
+                     a diagonal stiffness added to the operator on every level.
+    ``cg_norm``    : the CG stops at ``|r| <= cg_tol * |b|`` in this norm,
+                     ``"max"`` (default) or ``"l2"``.
 
     The box is padded with empty cells to a multiple of ``2**(L-1)`` cells per
     axis (and of ``n_slabs`` slabs along x), so every level halves exactly.
@@ -88,7 +92,11 @@ class DenseCMG:
 
     def __init__(self, grid, fixed_pred, *, material=None, n_levels=None, n_slabs=1, devices=None,
                  nu=0.3, Emin=1e-9, E0=1.0, penal=3.0, pre=3, post=3, cheb_ratio=8.0,
-                 cg_tol=1e-8, cg_maxit=200, coarse_tol=1e-2, coarse_maxit=2000):
+                 cg_tol=1e-8, cg_maxit=200, coarse_tol=1e-2, coarse_maxit=2000,
+                 spring=None, cg_norm="max"):
+        if cg_norm not in ("max", "l2"):
+            raise ValueError(f"cg_norm must be 'max' or 'l2', got {cg_norm!r}")
+        self.cg_norm = cg_norm
         self.grid = grid
         self.fixed_pred = fixed_pred
         if material is None:
@@ -114,8 +122,14 @@ class DenseCMG:
         self.dims = (grid.nx, grid.ny, grid.nz)
         self.N = (up(grid.nx, m * self.P), up(grid.ny, m), up(grid.nz, m))     # padded cells
         self.W = self.N[0] // self.P                                            # cells per slab along x
+        if spring is not None:
+            spring = onp.asarray(spring, float)
+            want = (grid.nx + 1, grid.ny + 1, grid.nz + 1, self.vec)
+            if spring.shape != want:
+                raise ValueError(f"spring must be {want}, got {spring.shape}")
+        self.spring = spring
         self._static = self._build_static()
-        self._jit = None
+        self._jit = self._jit_dc = None
 
     # --- static structure (host, once) ----------------------------------------
     def _build_static(self):
@@ -124,6 +138,9 @@ class DenseCMG:
         weight (a shared plane counts half on each side)."""
         P, v, L = self.P, self.vec, self.L
         out = []
+        spring = None
+        if self.spring is not None:
+            spring = onp.pad(self.spring, [(0, self.N[d] - self.dims[d]) for d in range(3)] + [(0, 0)])
         for l in range(L):
             f = 2 ** l
             W, Ny, Nz = self.W // f, self.N[1] // f, self.N[2] // f
@@ -142,7 +159,12 @@ class DenseCMG:
             xi = onp.arange(P)[:, None] * W + onp.arange(W + 1)[None, :]
             own = onp.ones((P, W + 1)); own[1:, 0] = 0.0                        # the lower slab owns a shared plane
             half = onp.ones((P, W + 1)); half[1:, 0] = 0.5; half[:-1, W] = 0.5
-            out.append(dict(notfixed=(~fixed).astype(onp.float64), xi=xi.astype(onp.int32), own=own, half=half))
+            st = dict(notfixed=(~fixed).astype(onp.float64), xi=xi.astype(onp.int32), own=own, half=half)
+            if spring is not None:                                              # full value on both sides of a cut
+                st["spring"] = onp.stack([spring[s * W:(s + 1) * W + 1] for s in range(P)])
+                for ax in range(3):
+                    spring = onp.asarray(_down(spring, ax))
+            out.append(st)
         return out
 
     # --- box <-> slab layout ----------------------------------------------------
@@ -198,7 +220,10 @@ class DenseCMG:
         ue = jnp.stack([u[_corner(a, n)] for a in range(8)], axis=3).reshape(n + (8 * v,))
         ye = lev["state"][..., None] * (ue @ self.material.KE.astype(u.dtype))
         y = self._scatter(ye.reshape(n + (8, v)), u.shape)
-        return self._exchange(y) * lev["free"]
+        y = self._exchange(y)
+        if "spring" in lev:
+            y = y + lev["spring"] * u
+        return y * lev["free"]
 
     def _dot(self, a, b, lev):
         return jax.lax.psum(jnp.sum(lev["own"][:, None, None, None] * a * b), _AXIS)
@@ -218,11 +243,14 @@ class DenseCMG:
             blk = blk.at[sl].add(state[..., None, None] * KEd[a])
         cnt = self._exchange(cnt)
         blk = self._exchange(blk)
+        if "spring" in st:
+            blk = blk + st["spring"][..., None] * jnp.eye(v, dtype=state.dtype)
         free = (cnt > 0)[..., None] * st["notfixed"]                          # active and not Dirichlet
         blk = blk * free[..., :, None] * free[..., None, :] \
             + jnp.eye(v, dtype=state.dtype) * (1.0 - free)[..., :, None]
-        return dict(state=state, free=free, Dinv=jnp.linalg.inv(blk), own=st["own"], half=st["half"],
-                    xi=st["xi"])
+        lev = dict(state=state, free=free, Dinv=jnp.linalg.inv(blk), own=st["own"], half=st["half"],
+                   xi=st["xi"])
+        return {**lev, "spring": st["spring"]} if "spring" in st else lev
 
     def _apply_dinv(self, r, lev):
         return jnp.einsum("...ab,...b->...a", lev["Dinv"], r)
@@ -298,10 +326,10 @@ class DenseCMG:
         u = u + ec * lev["free"]
         return self._smooth(u, b, lev, self.post)
 
-    def _solve_slab(self, static, rho, mask, b):
+    def _solve_slab(self, static, rho, mask, b, u0, tol, maxit):
         L, mat = self.L, self.material
         static = [{k: a[0] for k, a in d.items()} for d in static]            # drop the slab axis
-        rho, mask, b = rho[0], mask[0], b[0]
+        rho, mask, b, u0 = rho[0], mask[0], b[0], u0[0]
         m = mask.astype(rho.dtype)
         state, cmask = mat.state0(rho) * m, m
         S = []
@@ -316,17 +344,20 @@ class DenseCMG:
         l0 = S[0]; f0 = l0["free"]
         A = lambda x: self._mv(x, l0)
         M = lambda r: self._vcycle(r, S, 0)
-        amax = lambda r: jax.lax.pmax(jnp.max(jnp.abs(r)), _AXIS)
+        if self.cg_norm == "max":
+            norm = lambda r: jax.lax.pmax(jnp.max(jnp.abs(r)), _AXIS)
+        else:
+            norm = lambda r: jnp.sqrt(self._dot(r, r, l0))
 
         b = b * f0
-        u = jnp.zeros_like(b)
-        r = b
-        r0 = amax(r) + 1e-30; tol = self.cg_tol * r0
+        u = u0 * f0
+        r = b - A(u)
+        r0 = norm(b) + 1e-30; tol = tol * r0
         z = M(r); rz = self._dot(r, z, l0)
 
         def cond(st):
             u, r, p, rz, k = st
-            return (amax(r) > tol) & (k < self.cg_maxit)
+            return (norm(r) > tol) & (k < maxit)
 
         def body(st):
             u, r, p, rz, k = st
@@ -341,35 +372,73 @@ class DenseCMG:
         # compliance c = u^T K u and its design sensitivity dc = -u^T (dK/drho) u, cell by cell
         n = rho.shape
         v = self.vec
-        ue = jnp.stack([u[_corner(a, n)] for a in range(8)], axis=3).reshape(n + (8 * v,))
-        e = jnp.sum(ue * (ue @ mat.KE.astype(u.dtype)), axis=-1)             # per unit stiffness scale
+        e = self._energy(u, u, n)                                            # per unit stiffness scale
         ds = jax.jvp(mat.state0, (rho,), (jnp.ones_like(rho),))[1]
         one = jnp.ones((1,))
-        return dict(u=u[None], dc=(-ds * e * m)[None],
-                    c=jax.lax.psum(jnp.sum(l0["state"] * e), _AXIS) * one,
-                    iterations=k * one.astype(jnp.int32), residual=(amax(r) / r0) * one)
+        c = jax.lax.psum(jnp.sum(l0["state"] * e), _AXIS)
+        if "spring" in l0:
+            c = c + self._dot(u, l0["spring"] * u, l0)
+        return dict(u=u[None], dc=(-ds * e * m)[None], c=c * one,
+                    iterations=k * one.astype(jnp.int32), residual=(norm(r) / r0) * one)
+
+    def _energy(self, u, w, n):
+        """``w_e^T KE u_e`` of every cell (``n``: cell dims)."""
+        v = self.vec
+        at = lambda x: jnp.stack([x[_corner(a, n)] for a in range(8)], axis=3).reshape(n + (8 * v,))
+        return jnp.sum(at(w) * (at(u) @ self.material.KE.astype(u.dtype)), axis=-1)
+
+    def _sensitivity_slab(self, rho, mask, u, w):
+        rho, mask, u, w = rho[0], mask[0], u[0], w[0]
+        ds = jax.jvp(self.material.state0, (rho,), (jnp.ones_like(rho),))[1]
+        return (-ds * self._energy(u, w, rho.shape) * mask)[None]
 
     # --- public -------------------------------------------------------------------
     def create_solver(self):
-        """``solve(rho_s, mask_s, b_s) -> dict`` with ``u`` ``(P, W+1, Ny+1, Nz+1, vec)``,
+        """``solve(rho_s, mask_s, b_s, u0_s=None, tol=None, maxit=None) -> dict`` with ``u`` ``(P, W+1, Ny+1, Nz+1, vec)``,
         ``c`` (compliance), ``dc`` (its design sensitivity, shaped like ``rho_s``),
         ``iterations`` and ``residual``.
 
         ``rho_s``: design per slab (``split_cells``), ``mask_s``: the band as a
         boolean cell mask (``split_cells``), ``b_s``: the load (``split_nodes``).
-        Nothing is rebuilt when the band changes: it is an argument."""
+        Nothing is rebuilt when the band changes: it is an argument.
+
+        ``u0_s``: the displacement to start from, shaped like ``u`` (default:
+        zero), e.g. ``u`` of the previous design. ``tol`` / ``maxit`` replace
+        ``cg_tol`` / ``cg_maxit`` for this call, without recompiling. ``c`` is
+        ``u^T K u``; it equals ``b^T u`` only for a converged solve."""
         spec = PartitionSpec(_AXIS)
         static = jax.tree_util.tree_map(self.put, self._static)
         if self._jit is None:
-            def run(static, rho, mask, b):
-                specs = jax.tree_util.tree_map(lambda _: spec, (static, rho, mask, b))
-                return jax.shard_map(self._solve_slab, mesh=self.mesh, in_specs=specs,
-                                     out_specs=spec)(static, rho, mask, b)
+            def run(static, rho, mask, b, u0, tol, maxit):
+                specs = jax.tree_util.tree_map(lambda _: spec, (static, rho, mask, b, u0))
+                return jax.shard_map(self._solve_slab, mesh=self.mesh,
+                                     in_specs=specs + (PartitionSpec(), PartitionSpec()),
+                                     out_specs=spec)(static, rho, mask, b, u0, tol, maxit)
             self._jit = jax.jit(run)
 
-        def solve(rho_s, mask_s, b_s):
-            out = self._jit(static, self.put(rho_s), self.put(mask_s), self.put(b_s))
+        def solve(rho_s, mask_s, b_s, u0_s=None, tol=None, maxit=None):
+            b_s = self.put(b_s)
+            u0_s = jnp.zeros_like(b_s) if u0_s is None else self.put(u0_s)
+            out = self._jit(static, self.put(rho_s), self.put(mask_s), b_s, u0_s,
+                            jnp.asarray(self.cg_tol if tol is None else tol, jnp.float64),
+                            jnp.asarray(self.cg_maxit if maxit is None else maxit, jnp.int32))
             return dict(out, c=float(out["c"][0]), iterations=int(out["iterations"][0]),
                         residual=float(out["residual"][0]))
 
         return solve
+
+    def sensitivity(self, rho_s, mask_s, u_s, w_s):
+        """``-w^T (dK/drho) u`` per cell, shaped like ``rho_s``: the gradient of
+        ``J = l^T u`` when ``K u = b`` and ``K w = l``. For compliance ``w = u``
+        and the solver's ``dc`` already is this."""
+        spec = PartitionSpec(_AXIS)
+        if self._jit_dc is None:
+            self._jit_dc = jax.jit(jax.shard_map(self._sensitivity_slab, mesh=self.mesh,
+                                                 in_specs=(spec,) * 4, out_specs=spec))
+        return self._jit_dc(*(self.put(x) for x in (rho_s, mask_s, u_s, w_s)))
+
+    def dot(self, a_s, b_s):
+        """Inner product of two nodal fields in the slab layout; the plane two
+        slabs share counts once."""
+        own = jnp.asarray(self._static[0]["own"])[:, :, None, None, None]
+        return jnp.sum(own * a_s * b_s)
