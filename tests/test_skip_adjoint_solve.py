@@ -36,6 +36,18 @@ class Skew(Elasticity):
     skew = 0.2
 
 
+class SoftSkew(fe.Problem):
+    """Non-symmetric only where rho = 0, a region 1e6 times softer than the rest."""
+
+    def get_tensor_map(self):
+        def stress(u_grad, rho):
+            E = 1e-6 + rho ** 3
+            return (E * 0.5 * (u_grad + u_grad.T)).at[0, 0].add(0.2 * E * (rho < 1e-3) * u_grad[1, 1])
+        return stress
+
+    get_surface_maps = Elasticity.get_surface_maps
+
+
 class Setup:
     def __init__(self, cls=Elasticity, support=0.):
         mesh = fe.mesh.box_mesh((6., 3., 3.), mesh_size=1.)
@@ -116,13 +128,15 @@ def test_rough_solve_is_accepted(setup):
 
 
 @pytest.mark.parametrize("case", ["displacement", "sum of squares", "prescribed displacement",
-                                  "non-symmetric matrix", "one case of a batch"])
+                                  "non-symmetric matrix", "non-symmetric soft region", "one case of a batch"])
 def test_wrong_gradients_are_errors(setup, case):
     options = CG
     if case == "prescribed displacement":
         setup = Setup(support=0.1)
-    if case == "non-symmetric matrix":
-        setup, options = Setup(Skew), fe.KrylovSolverOptions(solver="gmres", tol=1e-10, restart=50)
+    if case.startswith("non-symmetric"):
+        setup = Setup(SoftSkew if "soft" in case else Skew)
+        setup.rho = setup.rho * (setup.problem.mesh[0].points[:, 2] < 1.5) if "soft" in case else setup.rho
+        options = fe.KrylovSolverOptions(solver="gmres", tol=1e-10, restart=50)
     solver = setup.solver(options=options)
     grad = jax.grad(setup.compliance(solver))
     if case == "displacement":

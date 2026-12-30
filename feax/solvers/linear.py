@@ -126,7 +126,9 @@ def linear_solve_adjoint(
 
 def _check_self_adjoint(load_error, asymmetry):
     """Host check of ``skip_adjoint_solve``: raise where its gradient would be wrong."""
-    if not max(onp.max(load_error), onp.max(asymmetry)) < 1e-5:
+    # just above rounding: a non-symmetric but soft region adds little to the matrix norm
+    limit = 1e-10 if load_error.dtype == onp.float64 else 1e-5
+    if not max(onp.max(load_error), onp.max(asymmetry)) < limit:
         raise ValueError(
             "skip_adjoint_solve=True would give a wrong gradient. The objective must be the "
             "compliance load . u of this solve's own load, with zero prescribed displacements "
