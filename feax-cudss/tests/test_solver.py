@@ -9,7 +9,7 @@ import pytest
 jax.config.update("jax_enable_x64", True)
 
 from feax_cudss import cudss
-from feax_cudss.cudss.solver import _transpose_csr
+from feax_cudss.cudss.solver import _MATCHING_IDS, _transpose_csr
 
 
 def _require_gpu():
@@ -317,6 +317,8 @@ def test_complex_general(dtype):
     token = cudss.factorize(token, values)
     x = cudss.solve(token, b)
     assert _rel_err(A, x, b) < _TOL[dtype]
+    with pytest.raises(Exception, match="Inertia requires"):
+        jax.jit(lambda t: cudss.inertia(cudss.query(t)))(token).block_until_ready()
 
 
 def test_jit_full_chain():
@@ -361,7 +363,7 @@ def test_explicit_typed_ffi_api_version():
     assert len(calls) >= 4  # analyze, factorize, query, solve(s)
     assert all("api_version = 4" in line for line in calls)
     assert all("has_side_effect = true" in line for line in calls)
-    assert "mhlo.backend_config" not in txt
+    assert all("mhlo.backend_config" not in line for line in calls)
     # analyze's static config rides the backend_config DICT attribute
     (analyze_line,) = [line for line in calls if "analyze" in line]
     assert "mtype_id = 1" in analyze_line and "batch_size = 1" in analyze_line
@@ -417,7 +419,9 @@ def test_vmap_batch_is_block_diagonal(monkeypatch):
     b_batch = jnp.stack([b, b])
 
     size_before = cudss.registry_size()
-    tokens = jax.vmap(lambda v: cudss.analyze(v, offsets, columns))(vals_batch)
+    tokens = jax.vmap(
+        lambda v: cudss.analyze(v, offsets, columns, pivoting="diagonal")
+    )(vals_batch)
     # ONE block-diagonal entry, its id broadcast across the batch
     assert tokens.id.shape == (2, 1)
     ids = np.asarray(tokens.id)
@@ -443,7 +447,7 @@ def test_explicit_batch_door():
     values, offsets, columns, A = _sym_system()
     n = A.shape[0]
     vals = jnp.stack([values, values * 2.0, values * 5.0])
-    token = cudss.analyze(vals, offsets, columns)
+    token = cudss.analyze(vals, offsets, columns, pivoting="diagonal")
     assert token.kind == "pbatch"
     assert token.batch_size == 3
     token = cudss.factorize(token, vals)
@@ -560,17 +564,122 @@ def test_custom_vjp_adjoint_reuse(monkeypatch):
 
 
 # inertia ======================================================================
-def test_inertia_indefinite():
+@pytest.mark.parametrize("pivoting", ["auto", "diagonal", "bunch_kaufman"])
+@pytest.mark.parametrize("mtype, offdiag", [("symmetric", 2.0), ("hermitian", 2j)])
+def test_inertia_indefinite(pivoting, mtype, offdiag):
     _require_gpu()
-    # shift=0: random symmetric, genuinely indefinite
+    # Positive diagonal entries can belong to an indefinite 2x2 pivot.
+    values = jnp.array([1.0, offdiag, 1.0])
+    offsets = jnp.array([0, 2, 3], dtype=jnp.int32)
+    columns = jnp.array([0, 1, 1], dtype=jnp.int32)
+    token = cudss.analyze(values, offsets, columns, mtype_id=mtype, pivoting=pivoting)
+    token = cudss.factorize(token, values)
+    for _ in range(2):
+        data = cudss.query(token)
+        np.testing.assert_array_equal(jax.jit(cudss.inertia)(data), [1, 1])
+        if pivoting != "diagonal":
+            assert jnp.all(data["diag"].real > 0)
+        cudss.release(token)
+
+
+_COLAMD_NO_INERTIA = pytest.mark.xfail(
+    reason="COLAMD reorderings factor with global row/col pivoting (LU-style); "
+    "the factor diagonal carries no inertia and cuDSS reports 0 0",
+    strict=True,
+)
+
+
+@pytest.mark.parametrize(
+    "reordering",
+    [
+        "default",
+        pytest.param("btf_colamd", marks=_COLAMD_NO_INERTIA),
+        pytest.param("colamd", marks=_COLAMD_NO_INERTIA),
+        "amd",
+        "nested_dissection",
+        "none",
+    ],
+)
+def test_inertia_indefinite_per_reordering(reordering):
+    """Diagonal pivoting gives the right inertia for every reordering that
+    accepts it (COLAMD does not, and has no inertia)."""
+    _require_gpu()
     values, offsets, columns, A = _sym_system(n=40, shift=0.0, seed=12)
+    b = jnp.asarray(np.random.default_rng(3).standard_normal(A.shape[0]))
     eigs = np.linalg.eigvalsh(np.asarray(A))
     expected = [int((eigs > 0).sum()), int((eigs < 0).sum())]
+    pivoting = "auto" if "colamd" in reordering else "diagonal"
 
-    token = cudss.analyze(values, offsets, columns)
+    token = cudss.analyze(
+        values, offsets, columns, reordering=reordering, pivoting=pivoting
+    )
     token = cudss.factorize(token, values)
+    x = cudss.solve(token, b)
+    np.testing.assert_allclose(np.asarray(A @ x), np.asarray(b), atol=1e-8)
     inertia = cudss.inertia(cudss.query(token))
     np.testing.assert_array_equal(np.asarray(inertia), expected)
+
+
+# matching =====================================================================
+@pytest.mark.parametrize("matching", list(_MATCHING_IDS))
+def test_matching_options(matching):
+    """Every matching option solves a badly scaled indefinite system, before and
+    after a rebuild, and keeps the inertia: scaling S A S does not change signs."""
+    _require_gpu()
+    values, offsets, columns, A = _sym_system(n=40, shift=0.0, seed=12)
+    n = A.shape[0]
+    d = jnp.asarray(10.0 ** np.random.default_rng(5).uniform(-3, 3, n))
+    rows = jnp.repeat(jnp.arange(n), jnp.diff(offsets))
+    values = values * d[rows] * d[columns]
+    A = np.asarray(A) * np.asarray(d)[:, None] * np.asarray(d)[None, :]
+    x_true = np.random.default_rng(3).standard_normal(n) / np.asarray(d)
+    b = jnp.asarray(A @ x_true)
+    eigs = np.linalg.eigvalsh(A / np.outer(d, d))  # same inertia (Sylvester)
+    expected = [int((eigs > 0).sum()), int((eigs < 0).sum())]
+
+    token = cudss.analyze(
+        values, offsets, columns, pivoting="diagonal", matching=matching
+    )
+    token = cudss.factorize(token, values)
+    for _ in range(2):
+        x = np.asarray(cudss.solve(token, b))
+        np.testing.assert_allclose(x * d, x_true * d, rtol=1e-6, atol=1e-6)
+        data = cudss.query(token)
+        np.testing.assert_array_equal(np.asarray(cudss.inertia(data)), expected)
+        if matching == "none":
+            assert jnp.all(data["scale_row"] == 0)
+        cudss.release(token)  # the rebuild must use the same matching
+
+
+def test_matching_rejects_unknown():
+    values, offsets, columns, _ = _sym_system()
+    for bad in ("default", 7, -1):
+        with pytest.raises(ValueError, match="matching"):
+            cudss.analyze(values, offsets, columns, matching=bad)
+    for alg in ("btf_colamd", "colamd"):
+        with pytest.raises(ValueError, match="matching"):
+            cudss.analyze(
+                values, offsets, columns, matching="max_diag_sum", reordering=alg
+            )
+    assert cudss.CuDSS().matching == "auto"
+
+
+def test_factorization_follows_the_arrays():
+    """Arrays on the last GPU factorize and solve there without naming it;
+    device_id is deprecated and ignored."""
+    _require_gpu()
+    gpu = jax.devices("gpu")[-1]
+    values, offsets, columns, A = _sym_system()
+    values, offsets, columns = jax.device_put((values, offsets, columns), gpu)
+    b = jax.device_put(jnp.ones(A.shape[0]), gpu)
+    with pytest.warns(DeprecationWarning, match="device_id"):
+        token = cudss.analyze(values, offsets, columns, device_id=0)
+    token = cudss.factorize(token, values)
+    for _ in range(2):
+        x = cudss.solve(token, b)
+        assert x.devices() == {gpu}
+        np.testing.assert_allclose(np.asarray(A) @ np.asarray(x), b, rtol=1e-8)
+        cudss.release(token)  # the rebuild must stay on the same GPU
 
 
 def test_inertia_heterogeneous_batch_attribution():
@@ -601,13 +710,24 @@ def test_inertia_heterogeneous_batch_attribution():
     )
     vals = jnp.asarray(np.stack([np.triu(A)[mask] for A in blocks]))
 
-    token = cudss.analyze(vals, offsets, columns, mtype_id=1, mview_id=1)
+    token = cudss.analyze(
+        vals, offsets, columns, mtype_id=1, mview_id=1, pivoting="diagonal"
+    )
     token = cudss.factorize(token, vals)
     inertia = cudss.inertia(cudss.query(token), batch_size=4)
     np.testing.assert_array_equal(np.asarray(inertia), expected)
 
+    token = cudss.factorize(cudss.analyze(vals, offsets, columns), vals)
+    data = cudss.query(token)
+    np.testing.assert_array_equal(
+        jax.jit(cudss.inertia)(data), np.sum(expected, axis=0)
+    )
+    with pytest.raises(Exception, match="Per-matrix inertia requires"):
+        jax.jit(lambda d: cudss.inertia(d, batch_size=4))(data).block_until_ready()
 
-def test_query_inertia_under_vmap():
+
+@pytest.mark.parametrize("wrap", [jax.jit, lambda f: f], ids=["jit", "eager"])
+def test_query_inertia_under_vmap(wrap):
     """query composes with vmap: ONE block query, input-ordered fields (diag,
     scales) split per block, block-global fields broadcast. Per-element
     inertia(query(token)) is what an IPM's inertia-correction loop reads
@@ -631,10 +751,12 @@ def test_query_inertia_under_vmap():
     )
     vals = jnp.asarray(np.stack([np.triu(A)[mask] for A in blocks]))
 
-    @jax.jit
+    @wrap
     @jax.vmap
     def per_block(v):
-        t = cudss.analyze(v, offsets, columns, mtype_id=1, mview_id=1)
+        t = cudss.analyze(
+            v, offsets, columns, mtype_id=1, mview_id=1, pivoting="diagonal"
+        )
         t = cudss.factorize(t, v)
         data = cudss.query(t)
         return cudss.inertia(data), data["diag"], data["lu_nnz"]
@@ -646,6 +768,15 @@ def test_query_inertia_under_vmap():
     # matrix diagonal; sanity-check block attribution via the sign counts
     assert lu_nnz.shape == (4, 1)  # block-global field: broadcast
     assert len(set(np.asarray(lu_nnz).ravel().tolist())) == 1
+
+    @jax.jit
+    @jax.vmap
+    def unsupported(v):
+        t = cudss.factorize(cudss.analyze(v, offsets, columns), v)
+        return cudss.inertia(cudss.query(t))
+
+    with pytest.raises(Exception, match="per-matrix counts require"):
+        unsupported(vals).block_until_ready()
 
 
 def test_query_inertia_under_nested_vmap():
@@ -675,7 +806,9 @@ def test_query_inertia_under_nested_vmap():
     @jax.vmap
     @jax.vmap
     def per_block(v):
-        t = cudss.analyze(v, offsets, columns, mtype_id=1, mview_id=1)
+        t = cudss.analyze(
+            v, offsets, columns, mtype_id=1, mview_id=1, pivoting="diagonal"
+        )
         t = cudss.factorize(t, v)
         data = cudss.query(t)
         return cudss.inertia(data), data["diag"], data["lu_nnz"]
@@ -945,7 +1078,8 @@ def test_query(dtype):
     offsets, columns, values = _csr_of(M1)  # upper triangle, mview upper
     n = b1.shape[0]
 
-    token = cudss.analyze(values, offsets, columns, mtype_id=1, mview_id=1)
+    mtype = "hermitian" if jnp.issubdtype(dtype, jnp.complexfloating) else "symmetric"
+    token = cudss.analyze(values, offsets, columns, mtype_id=mtype, mview_id=1)
     token = cudss.factorize(token, values)
     x = cudss.solve(token, b1)
     assert jnp.allclose(x, true_x1, rtol=1e-5, atol=1e-5)
@@ -1226,12 +1360,13 @@ def test_lineax_adapter():
     operator = cudss.CSROperator(sp.data, sp.indptr, sp.indices, lx.symmetric_tag)
     assert lx.is_symmetric(operator)
     assert operator.transpose() is operator
-    solver = cudss.CuDSS()
+    solver = cudss.CuDSS(pivoting="diagonal")
     b = jnp.asarray(np.random.default_rng(23).standard_normal(A.shape[0]))
 
     # explicit phases incl. query; symmetric tag resolves to mtype 1 (LDL)
     token = solver.analyze(operator)
     assert token.mtype_id == 1
+    assert token.pivot_id == 4
     token = solver.factorize(token, operator)
     x = solver.solve(token, b)
     assert _rel_err(A, x, b) < 1e-10
@@ -1464,6 +1599,18 @@ def test_cudss_config_knobs():
 
     with pytest.raises(ValueError, match="unknown reordering"):
         cudss.analyze(values, offsets, columns, reordering="bogus")
+    for pivoting in ("bogus", 7):
+        with pytest.raises(ValueError, match="pivoting"):
+            cudss.analyze(values, offsets, columns, pivoting=pivoting)
+    for pivoting in ("diagonal", "bunch_kaufman"):
+        with pytest.raises(ValueError, match="pivoting require"):
+            cudss.analyze(
+                values, offsets, columns, reordering="colamd", pivoting=pivoting
+            )
+    with pytest.raises(ValueError, match="requires a symmetric"):
+        cudss.analyze(
+            values, offsets, columns, mtype_id="general", pivoting="bunch_kaufman"
+        )
     for alg in ("btf_colamd", "colamd", 1, 2):
         with pytest.raises(ValueError, match="solve_only=True.*BTF/COLAMD"):
             jax.jit(
@@ -1582,107 +1729,3 @@ def test_concurrent_refactors_branch_from_one_token():
         results = list(pool.map(lambda t: solve(t).block_until_ready(), states * 4))
     for matrix, result in zip(matrices * 4, results):
         assert _rel_err(matrix, result, b) < 1e-12
-
-
-def _mg_devices_or_skip(count):
-    gpus = jax.devices("gpu")
-    if len(gpus) < count:
-        pytest.skip(f"cuDSS MG test needs {count} GPUs, {len(gpus)} visible")
-    return tuple(range(count))
-
-
-@pytest.mark.parametrize("count", [1, 2])
-def test_mg_mode_matches_single_gpu(count):
-    """devices=... (cuDSS MG mode) gives the single-GPU answers in every
-    phase, under jit and grad, for a block batch and after an eviction heal.
-
-    A one-device tuple still builds a cudssCreateMg handle, so the MG path
-    is exercised on a one-GPU machine; count=2 runs where two GPUs exist."""
-    _require_gpu()
-    devices = _mg_devices_or_skip(count)
-    values, offsets, columns, A = _sym_system(n=120, seed=41)
-    b = jnp.asarray(np.random.default_rng(42).standard_normal(A.shape[0]))
-
-    def run(vals, rhs, devs):
-        token = cudss.analyze(vals, offsets, columns, devices=devs)
-        return cudss.solve(cudss.factorize(token, vals), rhs)
-
-    ref = run(values, b, None)
-    token = cudss.factorize(
-        cudss.analyze(values, offsets, columns, devices=devices), values
-    )
-    assert token.devices == devices and token.mg_mask
-    assert _rel_err(A, cudss.solve(token, b), b) < _TOL[jnp.float64]
-    np.testing.assert_allclose(cudss.solve(token, b), ref, rtol=1e-12)
-
-    # jit: the operands come off XLA's stream, the factors off cuDSS's own
-    x_jit = jax.jit(lambda v, r: run(v, r, devices))(values, b)
-    np.testing.assert_allclose(x_jit, ref, rtol=1e-12)
-    loss = lambda devs: jax.jit(jax.grad(lambda v: jnp.sum(run(v, b, devs) ** 2)))(
-        values
-    )
-    np.testing.assert_allclose(loss(devices), loss(None), rtol=1e-10)
-
-    # refactorize, query, vmap (one block-diagonal MG entry)
-    t2 = cudss.refactorize(token, 2.0 * values)
-    assert _rel_err(2.0 * A, cudss.solve(t2, b), b) < _TOL[jnp.float64]
-    assert int(np.asarray(cudss.query(t2)["lu_nnz"])[0]) > 0
-    scales = jnp.asarray([1.0, 1.5, 3.0])
-    xs = jax.vmap(lambda s: run(s * values, b, devices))(scales)
-    for s, x in zip(scales, xs):
-        assert _rel_err(float(s) * A, x, b) < _TOL[jnp.float64]
-
-    # an evicted MG token heals with its MG config
-    for _ in range(cudss.cache_capacity()):
-        cudss.analyze(values, offsets, columns).id.block_until_ready()
-    before = cudss.rebuild_count()
-    np.testing.assert_allclose(cudss.solve(t2, b), ref / 2.0, rtol=1e-12)
-    assert cudss.rebuild_count() == before + 1
-
-
-def test_mg_mode_general_and_lineax():
-    """General (LU) MG tokens keep MG through the transpose re-analysis that
-    reverse mode needs, and the lineax front door takes devices too."""
-    import lineax as lx
-
-    _require_gpu()
-    values, offsets, columns, A = _general_complex_system()
-    b = jnp.asarray(np.random.default_rng(43).standard_normal(A.shape[0]) + 0j)
-
-    def loss(v, devs):
-        token = cudss.analyze(
-            v, offsets, columns, mtype_id="general", mview_id="full", devices=devs
-        )
-        return jnp.sum(jnp.abs(cudss.solve(cudss.factorize(token, v), b)) ** 2)
-
-    np.testing.assert_allclose(
-        jax.grad(loss)(values, (0,)), jax.grad(loss)(values, None), rtol=1e-10
-    )
-
-    # the lineax front door reads the full matrix (mview "full"), so hand it
-    # both triangles rather than _sym_system's upper-triangle storage
-    _, _, _, S = _sym_system(n=60, seed=44)
-    sym_offsets, sym_columns, sym_values = _csr_of(S)
-    rhs = jnp.ones(S.shape[0])
-    op = cudss.CSROperator(
-        sym_values, sym_offsets, sym_columns, tags=(lx.symmetric_tag,)
-    )
-    sol = lx.linear_solve(op, rhs, cudss.CuDSS(devices=[0]))
-    assert sol.state.devices == (0,)
-    assert _rel_err(S, sol.value, rhs) < _TOL[jnp.float64]
-
-
-def test_mg_mode_rejects_bad_device_sets():
-    _require_gpu()
-    values, offsets, columns, _ = _sym_system(n=20)
-    with pytest.raises(ValueError, match="must be one of devices"):
-        cudss.analyze(values, offsets, columns, devices=(1,))
-    with pytest.raises(ValueError, match="distinct"):
-        cudss.analyze(values, offsets, columns, devices=(0, 0))
-    with pytest.raises(ValueError, match="colamd"):
-        cudss.analyze(values, offsets, columns, devices=(0,), reordering="colamd")
-    with pytest.raises(Exception, match="does not exist"):
-        # a bit set past the visible device count is the C++ backstop
-        cudss.analyze(
-            values, offsets, columns, devices=(0, len(jax.devices("gpu")))
-        ).id.block_until_ready()

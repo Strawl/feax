@@ -34,7 +34,7 @@ x = cudss.solve(cudss.factorize(token, values), b)
 - Package `feax_cudss`, XLA FFI targets `feax_cudss_*`, and JAX primitive `feax_cudss_ffi`, so both packages can be loaded in one process.
 - `jax>=0.8.0` instead of `jax[cuda13]` as the dependency, so installing it does not replace a container's JAX.
 - Wheels for both x86_64 and aarch64.
-- The cuDSS multi-GPU mode of [spineax#31](https://github.com/johnviljoen/spineax/pull/31), on top of [spineax#30](https://github.com/johnviljoen/spineax/pull/30).
+- The cuDSS multi-GPU mode of [spineax#32](https://github.com/johnviljoen/spineax/pull/32) (commit 8ef0f3f), on top of [spineax#30](https://github.com/johnviljoen/spineax/pull/30).
 
 ## Build from source
 

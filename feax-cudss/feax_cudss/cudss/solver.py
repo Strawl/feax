@@ -1,5 +1,7 @@
 # Generated from spineax by tools/sync_from_spineax.py; edit there or in spineax.
 import dataclasses
+import operator
+import warnings
 from functools import cache
 
 import equinox as eqx
@@ -105,22 +107,16 @@ class FactorToken(eqx.Module):
     batch_size: int = eqx.field(static=True)  # 1 unless minted by the explicit door
     mtype_id: int = eqx.field(static=True)
     mview_id: int = eqx.field(static=True)
-    device_id: int = eqx.field(static=True)
+    devices: tuple = eqx.field(static=True)  # sorted; () = no MG mode
     reordering_id: int = eqx.field(static=True)  # cudssReorderingAlg_t 0-5
     memory_id: int = eqx.field(static=True)  # 0 device, 1 hybrid host+device
     emulation_bits: int = eqx.field(static=True)
     downcast_id: int = eqx.field(static=True)
     solve_only: bool = eqx.field(static=True)
+    pivot_id: int = eqx.field(static=True)
+    matching_id: int = eqx.field(static=True)
     transposed: bool = eqx.field(static=True, default=False)
     conjugated: bool = eqx.field(static=True, default=False)
-    mg_mask: int = eqx.field(static=True, default=0)  # MG devices bitmask, 0 = one GPU
-
-    @property
-    def devices(self) -> tuple[int, ...] | None:
-        """The GPUs this factorization spans in cuDSS MG mode, ``device_id``
-        first; None for an ordinary single-GPU token (``analyze``'s
-        ``devices`` argument, normalized)."""
-        return _mg_devices(self.mg_mask, self.device_id)
 
 
 def _structure_fingerprint(offsets_bd, columns_bd):
@@ -277,7 +273,12 @@ def _ffi_lowering(ctx, *operands, name, out_avals, attrs, has_side_effect):
         call_target_name=_ir.StringAttr.get(name),
         has_side_effect=_ir.BoolAttr.get(has_side_effect),
         backend_config=_ir.DictAttr.get(
-            {k: _ir.IntegerAttr.get(i64, int(v)) for k, v in attrs}
+            {
+                k: _ir.DenseI64ArrayAttr.get(v)
+                if isinstance(v, tuple)
+                else _ir.IntegerAttr.get(i64, int(v))
+                for k, v in attrs
+            }
         ),
         api_version=_ir.IntegerAttr.get(
             _ir.IntegerType.get_signless(32), _FFI_API_VERSION
@@ -301,7 +302,8 @@ def _ffi_call4(name, out_specs, *operands, has_side_effect=True, **attrs):
     """Emit one feax_cudss typed-FFI custom call (explicit api_version 4).
 
     ``out_specs`` is a tuple of ShapeDtypeStructs; returns a list of arrays.
-    Integer ``attrs`` become i64 FFI attributes (solver.cpp Attr<int64_t>).
+    Integer ``attrs`` become i64 FFI attributes (solver.cpp Attr<int64_t>),
+    tuples i64 arrays (Attr<ffi::Span<const int64_t>>).
     """
     out_avals = tuple(_ShapedArray(s.shape, jnp.dtype(s.dtype)) for s in out_specs)
     return _ffi_p.bind(
@@ -313,12 +315,12 @@ def _ffi_call4(name, out_specs, *operands, has_side_effect=True, **attrs):
     )
 
 
-# The per-entry cuDSS config, threaded as ONE tuple of i64 FFI attrs. It
+# The per-entry cuDSS config, threaded as ONE tuple of FFI attrs. It
 # rides every phase call (not just analyze) so a non-resident id (renamed
 # away by a later numeric phase, or LRU-evicted) can be rebuilt in the
 # handler from the call's own operands (self-healing; see solver.cpp).
 _CFG_KEYS = (
-    "device_id",
+    "devices",
     "mtype_id",
     "mview_id",
     "reordering_id",
@@ -326,7 +328,8 @@ _CFG_KEYS = (
     "emulation_bits",
     "downcast_id",
     "solve_only",
-    "mg_mask",
+    "pivot_id",
+    "matching_id",
 )
 
 
@@ -498,47 +501,25 @@ _REORDERING_IDS = {
     "none": 5,
 }
 _MEMORY_IDS = {"device": 0, "hybrid": 1}
-_MG_MAX_DEVICES = 16  # cuDSS limit on CUDSS_CONFIG_DEVICE_COUNT
-
-
-def _mg_mask(devices, device_id) -> int:
-    """``devices`` -> the i64 bitmask the FFI handlers decode (0 = no MG).
-
-    ``device_id`` (where the operands and the XLA stream live) must be one of
-    the devices; cuDSS is handed it first, the rest in ascending order.
-    None is the ordinary single-GPU handle; any tuple, even one device,
-    selects MG mode.
-    """
-    if devices is None:
-        return 0
-    devs = [int(d) for d in devices]
-    if len(set(devs)) != len(devs) or any(d < 0 or d > 62 for d in devs):
-        raise ValueError(
-            f"feax_cudss tokens: devices must be distinct GPU "
-            f"ordinals in 0..62, got {tuple(devices)}"
-        )
-    if device_id not in devs:
-        raise ValueError(
-            f"feax_cudss tokens: device_id {device_id} must be one "
-            f"of devices {tuple(devs)} (the operands live there)"
-        )
-    if len(devs) > _MG_MAX_DEVICES:
-        raise ValueError(
-            f"feax_cudss tokens: cuDSS MG mode takes at most "
-            f"{_MG_MAX_DEVICES} devices, got {len(devs)}"
-        )
-    return sum(1 << d for d in devs)
-
-
-def _mg_devices(mask, device_id) -> tuple[int, ...] | None:
-    if not mask:
-        return None
-    return (device_id,) + tuple(
-        d for d in range(63) if (mask >> d) & 1 and d != device_id
-    )
-
-
 _DOWNCAST_IDS = {"disabled": 0, "block_diagonal": 1, "diagonal": 2}
+_PIVOT_IDS = {
+    "auto": 0,
+    "none": 1,
+    "global_col": 2,
+    "global_row": 3,
+    "diagonal": 4,
+    "local_block": 5,
+    "bunch_kaufman": 6,
+}
+_MATCHING_IDS = {
+    "none": 0,
+    "max_diag_count": 1,
+    "max_min_diag": 2,
+    "max_min_diag_alt": 3,
+    "max_diag_sum": 4,
+    "max_diag_product": 5,
+    "auto": 6,
+}
 
 
 def _knob_id(table, value, what):
@@ -552,6 +533,24 @@ def _knob_id(table, value, what):
         ) from None
 
 
+def _device_tuple(devices) -> tuple:
+    """``devices=(0, 1, 3)`` as a sorted tuple of CUDA ordinals; () means no
+    MG mode. The handler checks them against the calling GPU."""
+    if devices is None:
+        return ()
+    try:
+        ordinals = tuple(sorted(operator.index(d) for d in devices))
+    except TypeError:
+        raise TypeError(
+            f"feax_cudss tokens: devices must be GPU numbers like (0, 1), got {devices!r}"
+        ) from None
+    if not ordinals:
+        raise ValueError("feax_cudss tokens: devices=() names no GPU")
+    if len(set(ordinals)) != len(ordinals):
+        raise ValueError(f"feax_cudss tokens: devices lists a GPU twice: {devices!r}")
+    return ordinals
+
+
 def analyze(
     csr_values,
     csr_offsets,
@@ -559,13 +558,15 @@ def analyze(
     *,
     mtype_id: str | int = "symmetric",
     mview_id: str | int = "upper",
-    device_id=0,
+    devices=None,
     reordering: str | int = "default",
     memory: str | int = "device",
     emulation_bits: int = 0,
     downcast_factors: str | int = "disabled",
     solve_only: bool = False,
-    devices=None,
+    pivoting: str | int = "auto",
+    matching: str | int = "auto",
+    device_id=None,
 ) -> FactorToken:
     """``mtype_id``: "general", "symmetric", "hermitian", "spd" or "hpd".
     ``mview_id``: "full", "upper" or "lower".
@@ -576,36 +577,86 @@ def analyze(
     ``downcast_factors`` stores factors in FP32, keeping the ``diagonal`` or
     ``block_diagonal`` in FP64; ``disabled`` keeps full precision.
     ``solve_only`` releases factorization workspace and forbids numeric updates.
+    ``pivoting`` selects cuDSS pivoting. Use ``diagonal`` for per-matrix inertia.
+    ``matching`` selects cuDSS matching and scaling. "auto" lets cuDSS choose by
+    matrix type; "none" disables it (the cuDSS 0.8 default).
+    With matching, cuDSS uses the values given here, so pass real ones, not
+    placeholders.
     Precision changes require checking residuals and, when needed, refinement.
     Every knob also accepts the raw cuDSS enum int.
-    ``devices``: GPU ordinals for cuDSS multi-GPU (MG) mode, e.g. ``(0, 1)``:
-    one process factorizes and solves across them. The CSR arrays and
-    right-hand sides stay on ``device_id`` (which must be listed); cuDSS
-    distributes the work. MG phases are synchronous, and the "btf_colamd" /
-    "colamd" reorderings are unavailable. None (default) is the ordinary
-    single-GPU path; a one-device tuple runs MG mode on that one GPU.
+
+    The factorization lives on the GPU holding the arrays. ``device_id`` is
+    deprecated and ignored.
+
+    Multi-GPU (cuDSS MG mode, one node): ``devices=(0, 1, 3)`` spreads the
+    factorization over exactly these GPUs. None (the default) does not mean
+    all GPUs: it is the plain single-GPU mode, on the GPU holding the arrays.
+    The numbers are CUDA ordinals (``jax.Device.local_hardware_id``) and must
+    include the GPU holding the arrays. The arrays stay there; cuDSS moves
+    the work. A single GPU, ``devices=(0,)``, runs MG mode on it, to
+    try the multi-GPU code on a one-GPU machine. MG mode does not support the
+    btf_colamd/colamd reorderings. With amd and none on several GPUs, the
+    solution can be wrong when another GPU in ``devices`` is busy (feax_cudss
+    warns). MG phases block the host. JAX preallocates most of every GPU it
+    sees, so set
+    ``XLA_PYTHON_CLIENT_PREALLOCATE=false`` (or a small
+    ``XLA_PYTHON_CLIENT_MEM_FRACTION``) to leave room for cuDSS on the
+    other GPUs.
 
     Column indices may be unsorted but must be unique within each row.
     """
+    if device_id is not None:
+        warnings.warn(
+            "feax_cudss: device_id is ignored; the factorization runs on the GPU "
+            "that holds the arrays",
+            DeprecationWarning,
+            stacklevel=2,
+        )
     reordering_id = _knob_id(_REORDERING_IDS, reordering, "reordering")
-    mg_mask = _mg_mask(devices, int(device_id))
-    if mg_mask and reordering_id in (1, 2):
+    mtype_id = _knob_id(_MTYPE_IDS, mtype_id, "mtype")
+    pivot_id = _knob_id(_PIVOT_IDS, pivoting, "pivoting")
+    if pivot_id not in _PIVOT_IDS.values():
+        raise ValueError("pivoting must be a cudssPivotType_t value (0-6)")
+    if pivot_id in (4, 6) and reordering_id in (1, 2):
         raise ValueError(
-            "feax_cudss tokens: cuDSS MG mode (devices=...) does "
-            "not support the btf_colamd / colamd reorderings"
+            "Diagonal and Bunch-Kaufman pivoting require ND, AMD or natural ordering"
+        )
+    if pivot_id == 6 and mtype_id not in (1, 2):
+        raise ValueError(
+            "Bunch-Kaufman pivoting requires a symmetric or Hermitian indefinite matrix"
         )
     if solve_only and reordering_id in (1, 2):
         raise ValueError("solve_only=True is unsupported with BTF/COLAMD reordering")
+    matching_id = _knob_id(_MATCHING_IDS, matching, "matching")
+    if matching_id not in _MATCHING_IDS.values():
+        raise ValueError("matching must be a cudssMatchingAlg_t value (0-6)")
+    if matching_id not in (0, 6) and reordering_id in (1, 2):
+        raise ValueError("matching must be auto or none with BTF/COLAMD reordering")
+    devices = _device_tuple(devices)
+    if devices and reordering_id in (1, 2):
+        raise ValueError(
+            "feax_cudss tokens: cuDSS multi-GPU mode does not support the "
+            "btf_colamd/colamd reorderings"
+        )
+    if len(devices) > 1 and reordering_id in (3, 5):
+        # the MG solve does not wait until every GPU has cleared its vectors
+        warnings.warn(
+            "feax_cudss: with the amd and none reorderings on several GPUs, the "
+            "solution can be wrong when another GPU in devices is busy; the "
+            "default reordering avoids this for normal systems",
+            stacklevel=2,
+        )
     cfg = (
-        int(device_id),
-        _knob_id(_MTYPE_IDS, mtype_id, "mtype"),
+        devices,
+        mtype_id,
         _knob_id(_MVIEW_IDS, mview_id, "mview"),
         reordering_id,
         _knob_id(_MEMORY_IDS, memory, "memory"),
         int(emulation_bits),
         _knob_id(_DOWNCAST_IDS, downcast_factors, "downcast_factors"),
         bool(solve_only),
-        mg_mask,
+        pivot_id,
+        matching_id,
     )
     core = _make_analyze_ad(_suffix(jnp.dtype(csr_values.dtype)), cfg)
     return core(
@@ -1070,13 +1121,13 @@ def _transpose_solve_general(token, rhs, nsteps):
         t_cols,
         mtype_id=0,
         mview_id=0,
-        device_id=token.device_id,
         reordering=token.reordering_id,
         memory=token.memory_id,
         emulation_bits=token.emulation_bits,
         downcast_factors=token.downcast_id,
         solve_only=token.solve_only,
-        devices=token.devices,
+        pivoting=token.pivot_id,
+        matching=token.matching_id,
     )
     t_token = factorize(t_token, t_token.values)
     t_token = dataclasses.replace(t_token, conjugated=token.conjugated)
@@ -1099,6 +1150,7 @@ _QUERY_FIELDS = (
     "nd_partition_tree",
     "nsuperpanels",
     "schur_shape",
+    "inertia_is_broadcast",
 )
 
 
@@ -1112,7 +1164,7 @@ _QUERY_SPLIT_FIELDS = frozenset({"diag", "scale_row", "scale_col"})
 
 @cache
 def _make_query(suffix, dtype, n, tree, cfg):
-    """token -> tuple of the 14 query outputs for a system of dimension n.
+    """Factor diagnostics and batching metadata for a system of dimension n.
 
     The CSR arrays ride along like every other phase so a non-resident id
     self-heals (and a resident one gets the fingerprint tamper check)."""
@@ -1145,7 +1197,7 @@ def _make_query(suffix, dtype, n, tree, cfg):
             values,
             **dict(zip(_CFG_KEYS, cfg)),
         )
-        return tuple(outs)
+        return (*outs, jnp.asarray(False))
 
     @query_id.def_vmap
     def _(axis_size, in_batched, token_id, offsets, columns, values):
@@ -1160,6 +1212,8 @@ def _make_query(suffix, dtype, n, tree, cfg):
         )
         batched = []
         for field, a in zip(_QUERY_FIELDS, outs):
+            if field == "inertia_is_broadcast":
+                a = jnp.asarray(a) | (axis_size > 1)  # a Python bool outside jit
             if field in _QUERY_SPLIT_FIELDS:
                 batched.append(a.reshape(axis_size, n))
             else:
@@ -1170,7 +1224,7 @@ def _make_query(suffix, dtype, n, tree, cfg):
 
 
 def query(token: FactorToken) -> dict:
-    """Read factor diagnostics; transformed tokens share the original factors."""
+    """Read factor diagnostics. Undefined inertia counts are -1."""
     _require_factorized(token, "query")
     B = _batch_of(token)
     tree = int(_ps.nd_partition_tree_size())
@@ -1185,31 +1239,56 @@ def query(token: FactorToken) -> dict:
         outs = fn(tid, offs_bd, cols_bd, token.values.reshape(-1))
     else:
         outs = fn(token.id, token.offsets, token.columns, token.values)
-    return dict(zip(_QUERY_FIELDS, outs))
+    data = dict(zip(_QUERY_FIELDS, outs))
+    has_inertia = token.mtype_id in (2, 4) or (
+        token.mtype_id in (1, 3)
+        and not jnp.issubdtype(token.dtype, jnp.complexfloating)
+    )
+    data["scalar_pivots"] = jnp.asarray(
+        has_inertia
+        and token.reordering_id not in (1, 2)
+        and (token.pivot_id in (1, 4) or token.mtype_id in (3, 4))
+    )
+    if not has_inertia:
+        data["inertia"] = jnp.full_like(data["inertia"], -1)
+    return data
 
 
 def inertia(data: dict, batch_size: int = 1):
-    """Per-block [positive, negative] inertia from the LDL factor diagonal.
+    """Return [positive, negative] counts for real symmetric or Hermitian matrices.
 
-    Factorizations use scalar pivots so each sign belongs to one input block.
-    cuDSS omits the off-diagonal entries needed to count signs of 2x2 pivots.
-    Magnitudes below 1e-13 are excluded from both counts.
+    Per-matrix counts under vmap or with ``batch_size > 1`` require scalar
+    pivots. Diagonal magnitudes below 1e-13 are excluded from those counts.
+    ``data["inertia"]`` contains cuDSS's total for the factorization.
     """
     diag = data["diag"]
+    if batch_size < 1 or diag.shape[0] % batch_size:
+        raise ValueError("batch_size must divide the factor diagonal length")
+    if batch_size > 1:
+        diag = eqx.error_if(
+            diag,
+            ~data["scalar_pivots"],
+            "Per-matrix inertia requires pivoting='diagonal'",
+        )
     diag_real = diag.real if jnp.iscomplexobj(diag) else diag
     n = diag.shape[0] // batch_size
 
     out = diag_real.reshape([batch_size, n])
 
-    # cuDSS pivoting threshold seems to be 1e-13. everything above this on
-    # plus or minus side seems to reliably indicate that particular inertia value.
     threshold = 1e-13
     positive = jnp.sum(out >= threshold, axis=1)
     negative = jnp.sum(out <= -threshold, axis=1)
 
     result = jnp.stack([positive, negative], axis=1, dtype=jnp.int32)
 
-    return result if batch_size > 1 else result[0]
+    if batch_size > 1:
+        return result
+    result = jnp.where(data["scalar_pivots"], result[0], data["inertia"])
+    return eqx.error_if(
+        result,
+        ~data["scalar_pivots"] & (data["inertia_is_broadcast"] | jnp.any(result < 0)),
+        "Inertia requires a symmetric/Hermitian matrix and per-matrix counts require pivoting='diagonal'",
+    )
 
 
 # registry escape hatches ======================================================
@@ -1377,13 +1456,10 @@ class CuDSS(lx.AbstractLinearSolver):
     emulation_bits: int = 0
     downcast_factors: str = "disabled"  # Check residuals when reducing precision.
     solve_only: bool = False  # Reanalyze before changing matrix values.
-    # cuDSS multi-GPU (MG) mode: GPU ordinals to span, None = one GPU
-    # (static: plain ints must not become tracers when the solver crosses jit)
-    devices: tuple[int, ...] | None = eqx.field(
-        static=True,
-        default=None,
-        converter=lambda d: None if d is None else tuple(int(i) for i in d),
-    )
+    pivoting: str = "auto"
+    matching: str = "auto"
+    # cuDSS multi-GPU mode: the GPU numbers to use (see ``analyze``)
+    devices: tuple | None = None
 
     # explicit phases ----------------------------------------------------------
 
@@ -1403,6 +1479,8 @@ class CuDSS(lx.AbstractLinearSolver):
             emulation_bits=self.emulation_bits,
             downcast_factors=self.downcast_factors,
             solve_only=self.solve_only,
+            pivoting=self.pivoting,
+            matching=self.matching,
             devices=self.devices,
         )
 

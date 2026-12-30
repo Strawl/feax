@@ -9,7 +9,7 @@ effect names, and the factor-cache environment variable.
 
     python tools/sync_from_spineax.py /path/to/spineax
 
-Files written: CMakeLists.txt, feax_cudss/**, tests/test_solver.py.
+Files written: CMakeLists.txt, feax_cudss/**, tests/*.py.
 pyproject.toml, README.md and LICENSE are maintained by hand.
 """
 
@@ -28,6 +28,8 @@ COPIES = {
     "spineax/cudss/solver.cpp": "feax_cudss/cudss/solver.cpp",
     "spineax/cudss/csr_transpose.cpp": "feax_cudss/cudss/csr_transpose.cpp",
     "tests/cudss/test_solver.py": "tests/test_solver.py",
+    "tests/cudss/test_multigpu.py": "tests/test_multigpu.py",
+    "tests/cudss/test_registry_robustness.py": "tests/test_registry_robustness.py",
     "CMakeLists.txt": "CMakeLists.txt",
 }
 

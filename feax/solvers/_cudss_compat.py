@@ -19,7 +19,12 @@ Notes on the mapping
   signature compatibility and ignored here.
 * ``CuDSSSolver`` is an ``equinox`` module with static pattern fields and a
   ``__call__(b, csr_values) -> (x, aux)`` returning a 2-tuple.
+* A feax-cudss whose ``analyze`` defaults to ``device_id=None`` has deprecated
+  the argument: it factorizes on the GPU holding the arrays. ``device_id`` is
+  then left out; every other version still gets it.
 """
+
+import inspect
 
 import equinox as eqx
 from jax import Array
@@ -40,15 +45,19 @@ from feax_cudss.cudss.solver import (
 )
 BACKEND = "feax-cudss"
 
+_device_id = inspect.signature(_analyze).parameters.get("device_id")
+_TAKES_DEVICE_ID = _device_id is not None and _device_id.default is not None
+
 
 def _analyze_on(csr_values, csr_offsets, csr_columns, *, device_id, mtype_id, mview_id, devices):
     """``analyze``, in cuDSS multi-GPU (MG) mode when ``devices`` is given."""
+    gpu = {"device_id": device_id} if _TAKES_DEVICE_ID else {}
     if devices is None:
         return _analyze(csr_values, csr_offsets, csr_columns,
-                        mtype_id=mtype_id, mview_id=mview_id, device_id=device_id)
+                        mtype_id=mtype_id, mview_id=mview_id, **gpu)
     try:
         return _analyze(csr_values, csr_offsets, csr_columns, mtype_id=mtype_id,
-                        mview_id=mview_id, device_id=device_id, devices=tuple(devices))
+                        mview_id=mview_id, devices=tuple(devices), **gpu)
     except TypeError as e:
         if "devices" not in str(e):
             raise

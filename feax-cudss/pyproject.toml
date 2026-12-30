@@ -13,7 +13,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "feax-cudss"
-version = "0.1.0"
+version = "0.1.0+strawl.8ef0f3f"
 description = "cuDSS sparse direct solves for JAX, packaged for FEAX (a build of spineax)"
 readme = "README.md"
 license = "MIT"
