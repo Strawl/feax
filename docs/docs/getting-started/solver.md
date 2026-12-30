@@ -94,6 +94,25 @@ Reuse substitutes `J⁻¹` for `J⁻ᵀ` in the adjoint, which is exact **only**
 A reused factorization (LU/Cholesky fill-in, plus device copies of the matrix) is held in a process-global cache (`FEAX_CUDSS_FACTOR_CACHE` entries; `import feax` sets it to 1 unless it is already set, the library default being 8) rather than freed after the solve. For large 3D problems the factors can be several GB; on unified-memory devices (e.g. GB10) this can trigger OOM. If memory is the binding constraint, keep `reuse_factorization=False` so each solve frees its factors immediately, or keep the cache small.
 :::
 
+##### Keep the analysis across optimization steps (`factor=`)
+
+By default every solve repeats cuDSS's symbolic analysis, which depends only on the mesh and dominates the time of large 3D solves. `solver.factor(...)` runs it once and returns a token; pass it as `factor=` and only the numeric factorization runs. The call then returns `(solution, factor)`, and the new token goes into the next step:
+
+```python
+factor = solver.factor(tp, traced_structure=ts)
+
+@jax.jit
+def step(tp, factor):
+    def loss(tp):
+        sol, new = solver(tp, traced_structure=ts, factor=factor)
+        return objective(sol), new
+    return jax.value_and_grad(loss, has_aux=True)(tp)   # the adjoint reuses the same factors
+
+(c, factor), dc = step(tp, factor)
+```
+
+It needs `linear=True`, `reuse_factorization=True` and a `SYMMETRIC` or `SPD` matrix type, on one GPU or with `devices=`. Always pass on the newest token: an older one still gives the right solution, but its factorization is rebuilt, analysis included.
+
 Leave it **off** (the default) for: single forward solves with no gradient (nothing to reuse), non-symmetric or uncertain-symmetry operators, memory-tight large problems, and pipelines that interleave many distinct factorizations (a token whose factorization has been evicted from the cache is factorized again at solve time, which costs a full factorization). Turn it **on** when the operator is genuinely symmetric/SPD, you take gradients or `vmap` over many load cases, and the factors fit in memory.
 
 ### Krylov Solvers

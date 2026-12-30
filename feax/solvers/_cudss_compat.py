@@ -12,8 +12,8 @@ Notes on the mapping
 * ``factorize(values, offsets, columns, device_id=, mtype_id=, mview_id=)`` ->
   ``analyze(...)`` then the numeric ``factorize(token, values)``. ``analyze``
   takes the raw cuDSS enum ints feax passes (mtype: general=0/symmetric=1/spd=3;
-  mview: full=0/upper=1/lower=2). feax analyzes on every call (a future
-  optimisation could reuse the analysed token through ``refactorize``).
+  mview: full=0/upper=1/lower=2). This analyzes on every call; a solver keeps
+  the analysis with ``factor=``, through ``refactorize`` / ``factorize_values``.
 * ``solve_with(token, b, device_id=)`` -> ``solve(token, b)``. The device is
   baked into the token at ``analyze`` time, so ``device_id`` is accepted for
   signature compatibility and ignored here.
@@ -72,6 +72,15 @@ def factorize(csr_values, csr_offsets, csr_columns, *,
     ``devices``: GPU ordinals for cuDSS multi-GPU (MG) mode, or None."""
     token = _analyze_on(csr_values, csr_offsets, csr_columns, device_id=device_id,
                         mtype_id=mtype_id, mview_id=mview_id, devices=devices)
+    return _numeric_factorize(token, csr_values)
+
+
+def factorize_values(token, csr_values):
+    """Numerically factorize new values on the pattern ``token`` was analyzed for.
+
+    Like ``refactorize`` it keeps the symbolic analysis, but it chooses the
+    pivots anew. The returned token replaces ``token``.
+    """
     return _numeric_factorize(token, csr_values)
 
 

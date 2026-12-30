@@ -99,9 +99,9 @@ factors and reaches further:
 
 The analysis (reordering and symbolic factorization) does not get faster with more GPUs: at
 3.09 M unknowns it takes about 100 s on two, three and four. On four GPUs it is 24 s at 0.82 M unknowns, 101 s at 3.09 M and
-185 s at 5.31 M. A run that refactorizes the same pattern many times pays for it once. FEAX's
-cuDSS path currently analyses again on every solver call, so for large systems that analysis
-time is part of every solve.
+185 s at 5.31 M. A run that refactorizes the same pattern many times pays for it once. FEAX
+analyses again on every solver call unless you pass `factor=`
+([Keep the analysis across optimization steps](../getting-started/solver.md)).
 
 The timing script, [`examples/benchmark/cudss_mg_bench.py`](https://github.com/Naruki-Ichihara/feax/blob/main/examples/benchmark/cudss_mg_bench.py), calls feax-cudss directly. It times the analysis, the refactorization and the solve for the
 ordinary single-GPU handle and for MG mode on one to four GPUs, and records the memory of every

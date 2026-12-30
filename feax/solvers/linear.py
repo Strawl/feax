@@ -222,8 +222,9 @@ def create_linear_solver(
     -------
     differentiable_solve : callable
         ``solver(traced_params, initial_guess=None, bc=None, traced_structure=None,
-        preconditioner=None) -> solution``, differentiable w.r.t.
-        ``traced_params`` (and ``bc``) via ``jax.grad``.
+        preconditioner=None, factor=None) -> solution``, differentiable w.r.t.
+        ``traced_params`` (and ``bc``) via ``jax.grad``. With ``factor=`` (see
+        ``Solver.factor``) it returns ``(solution, factor)``.
 
     Notes
     -----
@@ -428,7 +429,12 @@ def create_linear_solver(
         _reuse_factor = _mtype_id in (1, 3)   # SYMMETRIC or SPD => J = Jᵀ
 
     if _reuse_factor:
-        from feax.solvers._cudss_compat import factorize as _factorize, solve_with as _solve_with
+        from feax.solvers._cudss_compat import (
+            factorize as _factorize,
+            factorize_values as _factorize_values,
+            refactorize as _refactorize,
+            solve_with as _solve_with,
+        )
 
         def _factor_and_solve(initial_guess, traced_params, effective_bc, ts):
             res = res_bc_parametric(initial_guess, traced_params, effective_bc, ts)
@@ -438,6 +444,15 @@ def create_linear_solver(
                                devices=_devices)
             delta_sol = _solve_with(token, -res, device_id=_dev_id)
             return initial_guess + delta_sol, token
+
+        def _refactor_and_solve(initial_guess, traced_params, effective_bc, ts, factor):
+            """``_factor_and_solve`` on the pattern ``factor`` was analyzed for."""
+            res = res_bc_parametric(initial_guess, traced_params, effective_bc, ts)
+            op = J_bc_csr_parametric(initial_guess, traced_params, effective_bc, ts)
+            # Cholesky has no pivots to keep; an indefinite matrix gets new ones.
+            renew = _refactorize if _mtype_id == 3 else _factorize_values
+            token = renew(factor, op.data)
+            return initial_guess + _solve_with(token, -res), token
 
     # ``precond`` is the forward preconditioner of this call (a pytree, or
     # None): an argument of the custom_vjp so that a jitted caller can pass it
@@ -547,14 +562,45 @@ def create_linear_solver(
 
     differentiable_solve.defvjp(f_fwd, f_bwd)
 
+    # The same solve on a factorization the caller holds: only the numeric
+    # phase runs, and the token it leaves behind is returned for the next call.
+    @jax.custom_vjp
+    def solve_on_factor(traced_params, initial_guess, effective_bc, ts, factor):
+        return _refactor_and_solve(initial_guess, traced_params, effective_bc, ts, factor)
+
+    def g_fwd(traced_params, initial_guess, effective_bc, ts, factor):
+        sol, token = _refactor_and_solve(initial_guess, traced_params, effective_bc, ts, factor)
+        return (sol, token), (traced_params, sol, effective_bc, ts, None, token)
+
+    def g_bwd(res, cotangents):
+        return f_bwd(res, cotangents[0])
+
+    solve_on_factor.defvjp(g_fwd, g_bwd)
+
     can_omit_initial_guess = not solver_options.uses_x0()
 
     from ..utils import zero_like_initial_guess
 
     default_initial_guess = zero_like_initial_guess(problem, bc)
 
+    def _check_factor():
+        if not _reuse_factor:
+            raise ValueError(
+                "factor= needs a linear cuDSS solver with reuse_factorization=True and a "
+                "SYMMETRIC or SPD matrix_type, for the forward and the adjoint solve.")
+
+    def factor(traced_params, initial_guess=None, bc=None, traced_structure=None):
+        """Analyze and factorize the operator; see ``Solver.factor``."""
+        _check_factor()
+        effective_bc = bc if isinstance(bc, DirichletBC) else _default_bc
+        ig = default_initial_guess if initial_guess is None else initial_guess
+        op = J_bc_csr_parametric(ig, traced_params, effective_bc, traced_structure)
+        return _factorize(op.data, op.indptr, op.indices,
+                          device_id=_dev_id, mtype_id=_mtype_id, mview_id=_mview_id,
+                          devices=_devices)
+
     def solver_wrapper(traced_params, initial_guess=None, bc=None, traced_structure=None,
-                       preconditioner=None):
+                       preconditioner=None, factor=None):
         effective_bc = bc if isinstance(bc, DirichletBC) else _default_bc
         ig = default_initial_guess if (can_omit_initial_guess and initial_guess is None) else initial_guess
         if ig is None:
@@ -571,6 +617,10 @@ def create_linear_solver(
             raise ValueError("preconditioner has no effect with a direct forward solver.")
         else:
             precond = as_pytree(preconditioner)
+        if factor is not None:
+            _check_factor()
+            return solve_on_factor(traced_params, ig, effective_bc, traced_structure, factor)
         return differentiable_solve(traced_params, ig, effective_bc, traced_structure, precond)
 
+    solver_wrapper.factor = factor
     return solver_wrapper

@@ -90,7 +90,45 @@ class Solver:
         args = tuple(a.dofs if isinstance(a, Solution) else a for a in args)
         kwargs = {k: (v.dofs if isinstance(v, Solution) else v) for k, v in kwargs.items()}
         out = self._fn(*args, **kwargs)
+        if kwargs.get("factor") is not None:
+            sol, token = out
+            return (Solution(sol, self.layout) if self.return_solution else sol), token
         return Solution(out, self.layout) if self.return_solution else out
+
+    def factor(self, traced_params, initial_guess=None, bc=None, traced_structure=None):
+        """Analyze and factorize the operator, for solves that keep the analysis.
+
+        By default every solve repeats cuDSS's symbolic analysis (reordering),
+        which for a large 3D problem takes far longer than the factorization
+        and depends only on the mesh. Pass the returned token as ``factor=``
+        and only the numeric factorization runs; the call then returns
+        ``(solution, factor)``, and the new token replaces the old one::
+
+            factor = solver.factor(tp, traced_structure=ts)
+
+            @jax.jit
+            def step(tp, factor):
+                def loss(tp):
+                    sol, new = solver(tp, traced_structure=ts, factor=factor)
+                    return compliance(sol), new
+                return jax.value_and_grad(loss, has_aux=True)(tp)
+
+            for _ in range(n):
+                (c, factor), dc = step(tp, factor)
+                tp = update(tp, dc)
+
+        The adjoint solve reuses the same factors. An old token still gives the
+        right solution, but its factorization is rebuilt, analysis included.
+        Needs ``linear=True`` and ``DirectSolverOptions(solver="cudss",
+        reuse_factorization=True)`` with a SYMMETRIC or SPD matrix type.
+        """
+        fn = getattr(self._fn, "factor", None)
+        if fn is None:
+            raise ValueError("factor() needs a linear=True cuDSS solver without projection "
+                             "and without nullspace.")
+        if initial_guess is not None:
+            initial_guess = getattr(initial_guess, "dofs", initial_guess)
+        return fn(traced_params, initial_guess, bc, traced_structure)
 
     def residual(self, sol, traced_params, bc=None, traced_structure=None):
         """The BC-applied residual ``r(sol; traced_params)`` (flat)."""
