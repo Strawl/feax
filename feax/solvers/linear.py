@@ -351,7 +351,7 @@ def create_linear_solver(
         solver_options,
         cache_namespace="forward",
     )
-    if adjoint_solver_options is solver_options:
+    if adjoint_solver_options is solver_options and getattr(solver_options, "monitor", None) is None:
         adjoint_linear_solve_fn = linear_solve_fn
     else:
         adjoint_linear_solve_fn = create_linear_solve_fn(

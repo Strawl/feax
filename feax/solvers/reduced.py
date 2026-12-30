@@ -222,7 +222,7 @@ def _make_reduced_side_solve(problem, bc, P, options, n_red, namespace, precondi
     # KrylovSolverOptions: matrix-free (the preconditioner, if any, is built
     # from the LinearOperator the caller hands in)
     resolved = resolve_iterative_solver(options, MatrixProperty.SPD)
-    fn = create_iterative_solve_fn(resolved, preconditioner=preconditioner)
+    fn = create_iterative_solve_fn(resolved, preconditioner=preconditioner, label=namespace)
     return (lambda op, b: fn(op, b, np.zeros_like(b))), False
 
 
@@ -289,12 +289,14 @@ def create_reduced_solver(problem, bc, projection, solver_options, adjoint_solve
     else:
         resolved_adjoint_options = resolve_iterative_solver(adjoint_solver_options, MatrixProperty.SPD)
 
-    fwd_linear_solve_fn = create_iterative_solve_fn(resolved_solver_options, preconditioner=preconditioner)
-    if resolved_adjoint_options is resolved_solver_options and adjoint_preconditioner is preconditioner:
+    fwd_linear_solve_fn = create_iterative_solve_fn(
+        resolved_solver_options, preconditioner=preconditioner, label="forward")
+    if (resolved_adjoint_options is resolved_solver_options and adjoint_preconditioner is preconditioner
+            and resolved_solver_options.monitor is None):
         adj_linear_solve_fn = fwd_linear_solve_fn
     else:
         adj_linear_solve_fn = create_iterative_solve_fn(
-            resolved_adjoint_options, preconditioner=adjoint_preconditioner)
+            resolved_adjoint_options, preconditioner=adjoint_preconditioner, label="adjoint")
 
     # Lazy assembly of the reduced operator (colored probing, or the host
     # triple product for a wide pattern: feax.asd.reduced_assembler), only

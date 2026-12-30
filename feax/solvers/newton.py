@@ -741,13 +741,16 @@ def create_newton_solver(
                 f"DirectSolverOptions (got {type(linear_options).__name__})."
             )
 
-        iterative_solve_fn = create_linear_solve_fn(linear_options, preconditioner=preconditioner)
+        iterative_solve_fn = create_linear_solve_fn(linear_options, preconditioner=preconditioner,
+                                                    cache_namespace="forward")
         adjoint_fn_shared = (adjoint_linear_options is linear_options
-                             and adjoint_preconditioner is preconditioner)
+                             and adjoint_preconditioner is preconditioner
+                             and linear_options.monitor is None)
         adjoint_linear_solve_fn = (
             iterative_solve_fn if adjoint_fn_shared
             else create_linear_solve_fn(adjoint_linear_options,
-                                        preconditioner=adjoint_preconditioner)
+                                        preconditioner=adjoint_preconditioner,
+                                        cache_namespace="adjoint")
         )
 
         # Bulk Jacobian / residual as PARAMETRIC functions: (sol, tp, bc, ts).

@@ -136,6 +136,23 @@ solver = fe.create_solver(problem, bc,
     linear=True, traced_params=traced_params)
 ```
 
+#### Iteration counts (`monitor=`)
+
+`monitor` is called once per finished solve with a `fe.SolveInfo`: `label` (`"forward"` or `"adjoint"`), `solver`, `iterations`, `residual`, `target` and `converged`. For GMRES, `iterations` counts restart cycles.
+
+```python
+log = []
+options = fe.KrylovSolverOptions(solver="cg", tol=1e-6, monitor=log.append)
+...
+c, dc = jax.jit(jax.value_and_grad(loss))(tp)
+jax.effects_barrier()                       # the reports arrive asynchronously
+[(s.label, s.iterations) for s in log]
+```
+
+:::note Starting from the previous solution
+`tol` is relative to the residual at the initial guess, not to the load. A good initial guess therefore saves few iterations: the target shrinks with it. To stop at a fixed accuracy, use an absolute tolerance: `KrylovSolverOptions(tol=0., atol=eta * norm(load))`.
+:::
+
 Reach for a direct solver when the problem is well-conditioned and fits in memory, and Krylov when memory is the binding constraint.
 
 ### Preconditioners

@@ -302,14 +302,16 @@ def create_direct_preconditioner(options: DirectSolverOptions):
     return lambda A: jax.tree_util.Partial(_token_solve, _cudss_factor_token(A, state, co))
 
 
-def create_iterative_solve_fn(options: KrylovSolverOptions, preconditioner=None):
+def create_iterative_solve_fn(options: KrylovSolverOptions, preconditioner=None,
+                              label: str = "global"):
     """Create an iterative linear solve function ``solve(A, b, x0, preconditioner=None)``.
 
     ``A`` may be an assembled ``CSRMatrix``, a matvec callable, or a
     :class:`feax.solvers.preconditioners.LinearOperator`. The preconditioner
     (the one bound here, or the per-call override) is called with the
     operator of the solve, ``preconditioner(op) -> M``, so it is rebuilt from
-    the current operator every time.
+    the current operator every time. ``label`` names the solve in the reports
+    of ``options.monitor``.
     """
     if options.solver == "auto":
         raise ValueError(
@@ -330,6 +332,17 @@ def create_iterative_solve_fn(options: KrylovSolverOptions, preconditioner=None)
             if mv is not None:
                 return mv, M
         return op.matvec, M
+
+    if options.monitor is not None:
+        from .krylov import monitored_solve
+
+        def solve(A, b, x0, preconditioner=None):
+            A, M = operator_and_M(A, preconditioner)
+            return monitored_solve(
+                A, b, x0, M, solver=options.solver, tol=options.tol, atol=options.atol,
+                maxiter=options.maxiter, restart=options.restart or 20,
+                monitor=options.monitor, label=label)
+        return solve
 
     if options.solver == "cg":
         def solve(A, b, x0, preconditioner=None):
@@ -402,7 +415,8 @@ def create_linear_solve_fn(
             cache_namespace=cache_namespace,
         )
     if isinstance(solver_options, KrylovSolverOptions):
-        return create_iterative_solve_fn(solver_options, preconditioner=preconditioner)
+        return create_iterative_solve_fn(solver_options, preconditioner=preconditioner,
+                                         label=cache_namespace)
     raise TypeError(
         "Unsupported solver option type. "
         f"Expected DirectSolverOptions or KrylovSolverOptions, got {type(solver_options).__name__}."

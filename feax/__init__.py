@@ -203,6 +203,7 @@ from .solvers.common import (
     create_x0,
 )
 from .solvers.amg import rigid_body_modes
+from .solvers.krylov import SolveInfo
 from .solvers.preconditioners import AMGOptions, AMGPreconditioner, LinearOperator, amg, amg_from_matrix, jacobi, shared_factor
 from .solvers.eigen import (
     BucklingConvergenceError,

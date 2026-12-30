@@ -840,6 +840,14 @@ class KrylovSolverOptions(AbstractSolverOptions):
           fastest product, at the cost of one assembly and the matrix in memory.
         - "auto": "assembled" when the values exist anyway (a preconditioner
           such as :func:`feax.jacobi` assembled them), else "matfree".
+    monitor : callable, optional
+        ``monitor(info)`` is called on the host once per finished solve with a
+        :class:`feax.SolveInfo` (forward or adjoint, iterations, residual,
+        target). ``log = []; monitor=log.append`` collects them. It also works
+        under ``jax.jit``; the call is asynchronous, so run
+        ``jax.effects_barrier()`` before reading the log. ``None`` (default)
+        reports nothing. :func:`feax.vmap` and an AMG preconditioner with
+        ``rebuild_every`` run their own iterations and ignore it.
 
     Notes
     -----
@@ -854,6 +862,7 @@ class KrylovSolverOptions(AbstractSolverOptions):
     restart: Optional[int] = None
     x0_fn: Optional[Callable] = None
     operator: str = "auto"
+    monitor: Optional[Callable] = None
 
     def __post_init__(self):
         if self.operator not in ("auto", "matfree", "assembled"):
@@ -913,6 +922,7 @@ def resolve_iterative_solver(
         restart=options.restart,
         x0_fn=options.x0_fn,
         operator=options.operator,
+        monitor=options.monitor,
         check_convergence=options.check_convergence,
         convergence_threshold=options.convergence_threshold,
         verbose=options.verbose,
