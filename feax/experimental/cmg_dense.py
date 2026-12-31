@@ -295,6 +295,7 @@ class DenseCMG:
         whole = lambda x: jnp.zeros(size, A.dtype).at[rows].add((lev["own"][:, None, None, None] * x).reshape(-1))
         A, free, spring = jax.lax.psum((A, whole(lev["free"]), whole(lev.get("spring", 0.0 * lev["free"]))), _AXIS)
         A = A * free[:, None] * free + jnp.diag(1.0 - free + free * spring)
+        A = A + 1e-10 * jnp.diag(jnp.diag(A))                 # a loose piece of the band makes A singular
         inv = jax.scipy.linalg.cho_solve(jax.scipy.linalg.cho_factor(A), jnp.eye(size, dtype=A.dtype))
         return dict(inv=0.5 * (inv + inv.T), rows=rows)
 

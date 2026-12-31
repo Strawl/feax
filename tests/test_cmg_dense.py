@@ -129,6 +129,20 @@ def test_coarse_levels(case, P):
     assert counts[1] <= counts[0] + 1 and counts[0] <= 10
 
 
+def test_loose_piece_of_the_band(case):
+    """An unloaded piece without support makes the coarsest matrix singular."""
+    band = onp.ones((NX, NY, NZ), bool); band[8:12] = False
+    b = onp.zeros(SHAPE); b[4, :, 0, 2] = -1.0
+    results = []
+    for coarse_dense in (5000, 0):
+        cmg = DenseCMG(case["grid"], fixed_pred, n_levels=3, coarse_dense=coarse_dense)
+        out = cmg.create_solver()(cmg.split_cells(jnp.asarray(case["rho"])), cmg.split_cells(band),
+                                  cmg.split_nodes(b))
+        assert out["residual"] <= 1e-8
+        results.append(out["c"])
+    assert results[0] == pytest.approx(results[1], rel=1e-7)
+
+
 def test_wrong_arguments(case):
     with pytest.raises(ValueError, match="spring must be"):
         DenseCMG(case["grid"], fixed_pred, n_levels=2, spring=onp.zeros(3))
