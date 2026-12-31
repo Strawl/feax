@@ -112,6 +112,23 @@ def test_start_from_a_displacement(case, P, cg_norm):
     assert loose["residual"] <= 1e-2 and loose["iterations"] < cold["iterations"]
 
 
+@pytest.mark.parametrize("P", [1, 2])
+def test_coarse_levels(case, P):
+    """More levels cost no iterations on a uniform design, and the dense inverse of the
+    coarsest level gives the same solution as the PCG on it."""
+    cmg, solve, mask = make(case, P, case["spring"])
+    args = cmg.split_cells(case["rho"]), mask, cmg.split_nodes(case["b"])
+    u = cmg.merge_nodes(solve(*args)["u"])
+    pcg, solve_pcg, _ = make(case, P, case["spring"], coarse_dense=0)
+    onp.testing.assert_allclose(pcg.merge_nodes(solve_pcg(*args)["u"]), u, atol=1e-8 * abs(u).max())
+    counts = []
+    for n_levels in (2, 3):
+        cmg = DenseCMG(case["grid"], fixed_pred, n_slabs=P, n_levels=n_levels, cg_tol=1e-8)
+        half = cmg.split_cells(jnp.full((NX, NY, NZ), 0.5))
+        counts.append(cmg.create_solver()(half, *args[1:])["iterations"])
+    assert counts[1] <= counts[0] + 1 and counts[0] <= 10
+
+
 def test_wrong_arguments(case):
     with pytest.raises(ValueError, match="spring must be"):
         DenseCMG(case["grid"], fixed_pred, n_levels=2, spring=onp.zeros(3))

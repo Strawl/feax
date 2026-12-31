@@ -29,10 +29,12 @@ Several devices: the box is cut into ``n_slabs`` equal slabs along x (cuts on
 the coarsest grid lines); a slab holds its cells and the node planes on both
 its faces, the shared plane on both sides (consistent values). The per-slab
 program runs under ``jax.shard_map``; the only communication is one node plane
-per face (``ppermute``) and the scalar reductions (``psum`` / ``pmax``).
+per face (``ppermute``) and the reductions (``psum`` / ``pmax``).
 
-Precision: float64. Smoother: Chebyshev (block-Jacobi scaled); the coarsest
-level is solved by block-Jacobi PCG.
+Precision: float64. Smoother: Chebyshev (block-Jacobi scaled). The coarsest
+level is inverted once per design if it is small (one reduction per cycle),
+otherwise solved by block-Jacobi PCG (several reductions per PCG iteration,
+which limits the gain from more devices).
 """
 from __future__ import annotations
 
@@ -80,7 +82,9 @@ class DenseCMG:
                      isotropic SIMP elasticity from ``nu, Emin, E0, penal``).
     ``n_slabs``    : number of devices (default 1); ``devices``: which ones.
     ``pre, post``  : Chebyshev degrees; ``cheb_ratio``: interval ``[lam/ratio, lam]``.
-    ``coarse_tol, coarse_maxit`` : block-Jacobi PCG on the coarsest level.
+    ``coarse_dense`` : a coarsest level of at most this many unknowns is inverted
+                     as a dense matrix, held by every device.
+    ``coarse_tol, coarse_maxit`` : block-Jacobi PCG on a larger coarsest level.
     ``spring``     : optional nodal springs to the ground, ``(nx+1, ny+1, nz+1, vec)``:
                      a diagonal stiffness added to the operator on every level.
     ``cg_norm``    : the CG stops at ``|r| <= cg_tol * |b|`` in this norm,
@@ -92,7 +96,7 @@ class DenseCMG:
 
     def __init__(self, grid, fixed_pred, *, material=None, n_levels=None, n_slabs=1, devices=None,
                  nu=0.3, Emin=1e-9, E0=1.0, penal=3.0, pre=3, post=3, cheb_ratio=8.0,
-                 cg_tol=1e-8, cg_maxit=200, coarse_tol=1e-2, coarse_maxit=2000,
+                 cg_tol=1e-8, cg_maxit=200, coarse_dense=5000, coarse_tol=1e-2, coarse_maxit=2000,
                  spring=None, cg_norm="max"):
         if cg_norm not in ("max", "l2"):
             raise ValueError(f"cg_norm must be 'max' or 'l2', got {cg_norm!r}")
@@ -115,6 +119,7 @@ class DenseCMG:
         self.mesh = Mesh(onp.array(devices), (_AXIS,))
         self.pre, self.post, self.cheb_ratio = int(pre), int(post), float(cheb_ratio)
         self.cg_tol, self.cg_maxit = float(cg_tol), int(cg_maxit)
+        self.coarse_dense = coarse_dense
         self.coarse_tol, self.coarse_maxit = float(coarse_tol), int(coarse_maxit)
 
         m = 2 ** (self.L - 1)
@@ -128,6 +133,12 @@ class DenseCMG:
             if spring.shape != want:
                 raise ValueError(f"spring must be {want}, got {spring.shape}")
         self.spring = spring
+        # Largest eigenvalue of (diagonal blocks of KE)^-1 KE. It bounds that of Dinv A on
+        # every level and for every design, because A and its blocks are sums of the same
+        # cell matrices. An estimate that is too low makes the smoother amplify errors.
+        KE = onp.asarray(self.material.KE)
+        D = KE * onp.kron(onp.eye(8), onp.ones((self.vec, self.vec)))
+        self.lam_max = float(onp.linalg.eigvals(onp.linalg.solve(D, KE)).real.max())
         self._static = self._build_static()
         self._jit = self._jit_dc = None
 
@@ -255,24 +266,9 @@ class DenseCMG:
     def _apply_dinv(self, r, lev):
         return jnp.einsum("...ab,...b->...a", lev["Dinv"], r)
 
-    def _lmax(self, lev, its=12):
-        ni, nj, nk = lev["free"].shape[:3]
-        par = (lev["xi"][:, None, None] + jnp.arange(nj)[None, :, None] + jnp.arange(nk)[None, None, :]) & 1
-        x = (1.0 - 2.0 * par)[..., None].astype(lev["free"].dtype) * lev["free"]
-        T = lambda y: self._apply_dinv(self._mv(y, lev), lev) * lev["free"]
-
-        def body(_, st):
-            x, lam = st
-            y = T(x)
-            lam = self._dot(x, y, lev) / (self._dot(x, x, lev) + 1e-300)
-            return y / (jnp.sqrt(self._dot(y, y, lev)) + 1e-300), lam
-
-        _, lam = jax.lax.fori_loop(0, its, body, (x, jnp.zeros((), x.dtype)))
-        return 1.1 * lam
-
     def _smooth(self, u, b, lev, degree, zero_init=False):
         F = lev["free"]
-        hi = lev["lam"]; lo = hi / self.cheb_ratio
+        hi = self.lam_max; lo = hi / self.cheb_ratio
         theta, delta = 0.5 * (hi + lo), 0.5 * (hi - lo)
         sigma = theta / delta; rho = 1.0 / sigma
         r = b * F if zero_init else (b - self._mv(u, lev)) * F
@@ -286,8 +282,28 @@ class DenseCMG:
             rho = rho_n
         return u * F
 
+    def _coarse_inverse(self, lev):
+        """The inverse of the whole coarsest operator, and the rows of this slab's nodes."""
+        v, n = self.vec, lev["state"].shape
+        nodes = (self.N[0] // 2 ** (self.L - 1) + 1, n[1] + 1, n[2] + 1)
+        size = v * int(onp.prod(nodes))
+        dof = jnp.arange(size).reshape(nodes + (v,))[lev["xi"]]
+        rows = dof.reshape(-1)
+        cells = jnp.stack([dof[_corner(a, n)] for a in range(8)], axis=3).reshape(-1, 8 * v)
+        A = jnp.zeros((size, size), lev["state"].dtype).at[cells[:, :, None], cells[:, None]].add(
+            lev["state"].reshape(-1, 1, 1) * self.material.KE)
+        whole = lambda x: jnp.zeros(size, A.dtype).at[rows].add((lev["own"][:, None, None, None] * x).reshape(-1))
+        A, free, spring = jax.lax.psum((A, whole(lev["free"]), whole(lev.get("spring", 0.0 * lev["free"]))), _AXIS)
+        A = A * free[:, None] * free + jnp.diag(1.0 - free + free * spring)
+        inv = jax.scipy.linalg.cho_solve(jax.scipy.linalg.cho_factor(A), jnp.eye(size, dtype=A.dtype))
+        return dict(inv=0.5 * (inv + inv.T), rows=rows)
+
     def _coarse_solve(self, b, lev):
         fc = lev["free"]
+        if "inv" in lev:
+            r = (lev["own"][:, None, None, None] * b).reshape(-1)
+            r = jax.lax.psum(jnp.zeros(lev["inv"].shape[0], b.dtype).at[lev["rows"]].add(r), _AXIS)
+            return (lev["inv"][lev["rows"]] @ r).reshape(b.shape) * fc
         A = lambda x: self._mv(x, lev) + (1.0 - fc) * x
         M = lambda r: self._apply_dinv(r, lev)
         b = b * fc
@@ -335,12 +351,14 @@ class DenseCMG:
         S = []
         for l in range(L):
             S.append(self._level(state, cmask > 0, static[l]))
-            if l < L - 1:                                    # coarse cell: mean over its band children
+            if l < L - 1:                                    # coarse cell: mean over its band children,
+                                                             # times 2, the edge length (K ~ h in 3D)
                 box = lambda a: a.reshape(a.shape[0] // 2, 2, a.shape[1] // 2, 2, a.shape[2] // 2, 2).sum((1, 3, 5))
                 cnt = box(cmask)
-                state = box(state) / jnp.maximum(cnt, 1.0)
+                state = 2.0 * box(state) / jnp.maximum(cnt, 1.0)
                 cmask = (cnt > 0).astype(rho.dtype)
-        S = [{**S[l], "lam": self._lmax(S[l])} for l in range(L - 1)] + [S[-1]]
+        if self.vec * onp.prod([n // 2 ** (L - 1) + 1 for n in self.N]) <= self.coarse_dense:
+            S[-1].update(self._coarse_inverse(S[-1]))
         l0 = S[0]; f0 = l0["free"]
         A = lambda x: self._mv(x, l0)
         M = lambda r: self._vcycle(r, S, 0)
