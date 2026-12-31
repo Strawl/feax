@@ -393,10 +393,12 @@ def create_grid_density_filter(dims, radius: float, sharding=None) -> Callable:
             element planes within ``radius`` of its cuts.
 
     Returns:
-        filter_fn: ``(nx, ny, nz) -> (nx, ny, nz)``, pure JAX and differentiable
+        filter_fn: ``(nx, ny, nz) -> (nx, ny, nz)``, pure JAX and differentiable. It is
+            a pytree (``jax.tree_util.Partial``): give it to your own jitted functions as
+            an argument, so that its mesh-sized arrays don't become constants in them.
     """
     if radius <= 1.0:
-        return lambda rho: rho
+        return jax.tree_util.Partial(lambda rho: rho)
     if sharding is None:
         sharding = jax.sharding.NamedSharding(
             jax.sharding.Mesh(jax.devices()[:1], ("x",)), jax.sharding.PartitionSpec("x"))
@@ -412,21 +414,25 @@ def create_grid_density_filter(dims, radius: float, sharding=None) -> Callable:
     offsets = onp.stack(onp.meshgrid(*[onp.arange(-w, w + 1)] * 3, indexing="ij"), axis=-1)
     cone = onp.maximum(radius - onp.linalg.norm(offsets, axis=-1), 0.0)
     size = (width + 2 * w, dims[1] + 2 * w, dims[2] + 2 * w)
-    spectrum = onp.fft.rfftn(cone, size, axes=(0, 1, 2))
+    spectrum = np.asarray(onp.fft.rfftn(cone, size, axes=(0, 1, 2)))
     up = [(i, i + 1) for i in range(parts - 1)]
     down = [(i + 1, i) for i in range(parts - 1)]
 
-    def part(x):
+    def part(x, spectrum):
         below = jax.lax.ppermute(x[-w:], axis, up)
         above = jax.lax.ppermute(x[:w], axis, down)
         x = np.concatenate([below, x, above])
         y = np.fft.irfftn(np.fft.rfftn(x, size) * spectrum, size)
         return y[2 * w:, w:w + dims[1], w:w + dims[2]]
 
-    smooth = jax.jit(jax.shard_map(part, mesh=device_mesh, in_specs=sharding.spec,
-                                   out_specs=sharding.spec))
-    weight_sum = smooth(jax.device_put(np.ones(dims), sharding))
-    return lambda rho: np.clip(smooth(rho) / weight_sum, 0.0, 1.0)
+    smooth = jax.jit(jax.shard_map(part, mesh=device_mesh, out_specs=sharding.spec,
+                                   in_specs=(sharding.spec, jax.sharding.PartitionSpec())))
+    weight_sum = smooth(jax.device_put(np.ones(dims), sharding), spectrum)
+
+    def filter_fn(spectrum, weight_sum, rho):
+        return np.clip(smooth(rho, spectrum) / weight_sum, 0.0, 1.0)
+
+    return jax.tree_util.Partial(filter_fn, spectrum, weight_sum)
 
 
 def heaviside_projection(rho, beta=10.0, threshold=0.5):
