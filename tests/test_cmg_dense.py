@@ -98,6 +98,19 @@ def test_sensitivity_of_a_general_output(case, P):
 
 
 @pytest.mark.parametrize("P", [1, 2])
+def test_slab_in_pieces(case, P, monkeypatch):
+    """The products and sensitivities of large slabs, computed in pieces along x."""
+    out = []
+    for piece in (2**23, 200):
+        monkeypatch.setattr("feax.experimental.cmg_dense.PIECE", piece)
+        cmg, solve, mask = make(case, P, case["spring"])
+        s = solve(cmg.split_cells(case["rho"]), mask, cmg.split_nodes(case["b"]))
+        out.append((s["u"], s["dc"], cmg.sensitivity(cmg.split_cells(case["rho"]), mask, s["u"], s["u"])))
+    for whole, pieces in zip(*out):
+        onp.testing.assert_allclose(pieces, whole, atol=1e-8 * abs(whole).max())
+
+
+@pytest.mark.parametrize("P", [1, 2])
 @pytest.mark.parametrize("cg_norm", ["max", "l2"])
 def test_start_from_a_displacement(case, P, cg_norm):
     cmg, solve, mask = make(case, P, cg_norm=cg_norm)

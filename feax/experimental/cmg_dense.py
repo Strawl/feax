@@ -46,6 +46,7 @@ from jax.sharding import Mesh, PartitionSpec
 from .cmg import ScalarMaterial, _CORNERS, auto_levels, simp
 
 _AXIS = "slab"
+PIECE = 2**23   # cells whose 24 corner values are held at once; larger slabs go in pieces along x
 
 
 def _corner(a, n):
@@ -194,10 +195,10 @@ class DenseCMG:
     def split_nodes(self, b):
         """Nodal field ``(nx+1, ny+1, nz+1, vec)`` -> ``(P, W+1, Ny+1, Nz+1, vec)``;
         a shared plane carries its full value in both slabs."""
-        b = jnp.asarray(b)
+        xp = onp if isinstance(b, onp.ndarray) else jnp      # a large host array stays there until put()
         pad = [(0, self.N[d] - self.dims[d]) for d in range(3)] + [(0, 0)]
-        b = jnp.pad(b, pad)
-        return jnp.stack([b[s * self.W:(s + 1) * self.W + 1] for s in range(self.P)])
+        b = xp.pad(b, pad)
+        return xp.stack([b[s * self.W:(s + 1) * self.W + 1] for s in range(self.P)])
 
     def merge_nodes(self, us):
         us = jax.device_put(us, self.devices[0])
@@ -207,7 +208,7 @@ class DenseCMG:
 
     def put(self, x):
         """Place a ``(P, ...)`` array on the devices, one row each."""
-        return jax.device_put(jnp.asarray(x), jax.sharding.NamedSharding(self.mesh, PartitionSpec(_AXIS)))
+        return jax.device_put(x, jax.sharding.NamedSharding(self.mesh, PartitionSpec(_AXIS)))
 
     # --- the per-slab program (runs inside shard_map) ---------------------------
     def _exchange(self, y):
@@ -225,12 +226,38 @@ class DenseCMG:
             y = y.at[_corner(a, n)].add(fe[:, :, :, a])
         return y
 
+    def _in_pieces(self, f, cells, *nodal):
+        """``f(cells, *nodal)`` on pieces of the slab along x, stacked: ``(pieces, ...)``."""
+        W, k = cells.shape[0], 1
+        while cells.size // k > PIECE and W % (2 * k) == 0:
+            k *= 2
+        if k == 1:
+            return f(cells, *nodal)[None]
+        w = W // k
+
+        def piece(i):
+            cut = lambda x, planes: jax.lax.dynamic_slice_in_dim(x, i * w, planes)
+            return f(cut(cells, w), *(cut(x, w + 1) for x in nodal))
+
+        return jax.lax.map(piece, jnp.arange(k))
+
     def _mv(self, u, lev):
-        n = lev["state"].shape
         v = self.vec
-        ue = jnp.stack([u[_corner(a, n)] for a in range(8)], axis=3).reshape(n + (8 * v,))
-        ye = lev["state"][..., None] * (ue @ self.material.KE.astype(u.dtype))
-        y = self._scatter(ye.reshape(n + (8, v)), u.shape)
+
+        def product(state, u):
+            n = state.shape
+            ue = jnp.stack([u[_corner(a, n)] for a in range(8)], axis=3).reshape(n + (8 * v,))
+            ye = state[..., None] * (ue @ self.material.KE.astype(u.dtype))
+            return self._scatter(ye.reshape(n + (8, v)), u.shape)
+
+        y = self._in_pieces(product, lev["state"], u)
+        k, w = y.shape[0], y.shape[1] - 1
+        if k == 1:
+            y = y[0]
+        else:                                                # neighbours share a node plane
+            ends = y[:, -1]
+            y = jnp.concatenate([y[:, :-1].reshape((k * w,) + u.shape[1:]), jnp.zeros_like(u[:1])])
+            y = y.at[w::w].add(ends)
         y = self._exchange(y)
         if "spring" in lev:
             y = y + lev["spring"] * u
@@ -403,8 +430,13 @@ class DenseCMG:
     def _energy(self, u, w, n):
         """``w_e^T KE u_e`` of every cell (``n``: cell dims)."""
         v = self.vec
-        at = lambda x: jnp.stack([x[_corner(a, n)] for a in range(8)], axis=3).reshape(n + (8 * v,))
-        return jnp.sum(at(w) * (at(u) @ self.material.KE.astype(u.dtype)), axis=-1)
+
+        def energy(cells, u, w):
+            m = cells.shape
+            at = lambda x: jnp.stack([x[_corner(a, m)] for a in range(8)], axis=3).reshape(m + (8 * v,))
+            return jnp.sum(at(w) * (at(u) @ self.material.KE.astype(u.dtype)), axis=-1)
+
+        return self._in_pieces(energy, jnp.zeros(n, bool), u, w).reshape(n)
 
     def _sensitivity_slab(self, rho, mask, u, w):
         rho, mask, u, w = rho[0], mask[0], u[0], w[0]
